@@ -395,6 +395,129 @@ When you have finished with a run, delete its objects:
 byoc-s3 cleanup --run-dir reports/my-test
 ```
 
+## Run the synthetic test
+
+The synthetic test checks whether a storage system can serve the S3 requests of BYOC at two tiers, 10 TB/day and 100 TB/day, for search and ingestion together. It never sends more load than two 10 GbE client machines can carry. It never stores more than 5 TB. It finishes in one working day.
+
+The test measures what fits in that limit. It projects the rest with a fixed formula, and it labels every value in the report as measured, projected or not verified.
+
+It needs one client machine, and two are better. Each client has 16 cores, 32 GB of memory, a 10 GbE network card used only by the test, and a path to the storage with no proxy. The storage needs 5 TB free in one bucket.
+
+### Declare your storage
+
+Before the run, write what you know about the storage system in a file. The projection uses these values. A value you leave out makes its result not verified.
+
+```yaml
+nodes: 6                       # front-end (S3) nodes
+node_line_rate_gbit: 10        # network speed of one node
+load_balancer: none            # or {model: "...", capacity_mb_s: 12000}
+drives: {count: 72, class: HDD, raw_capacity_tb: 800}   # class: HDD, SSD or NVMe
+protection: "erasure coding 8+3"
+ram_cache_gb: 0
+ssd_cache_gb: 0
+software_version: "1.2.3"
+```
+
+### Measure AWS S3 and Google Cloud Storage first
+
+The pass limits compare your storage with the two hyperscalers. Run the same stages against each of them, from a machine in the same region as the storage. For each run, set the connection variables to the bucket and the keys of that provider. Google Cloud Storage uses its S3-compatible API with HMAC keys. Use its plain HTTP endpoint for the baseline: over HTTPS, Google negotiates HTTP/2, which puts every request on one connection, and the run then measures that connection (about 850 GETs per second), not the storage. Each run writes a baseline file in its run directory. Measure them again every six months. The baselines measured for the first release are in `baselines/`, and the code that built them is in `infra/baseline-cloud/`.
+
+```bash
+byoc-s3 synthetic --baseline-provider aws --region us-east-1 --runner-location m5a.8xlarge --run-dir reports/aws-baseline
+byoc-s3 synthetic --baseline-provider gcs --endpoint http://storage.googleapis.com --region us-central1 --runner-location n2-standard-16 --run-dir reports/gcs-baseline
+```
+
+### Run the test with one client
+
+```bash
+byoc-s3 synthetic --declared declared.yaml --node-address 10.0.0.11 --baseline reports/aws-baseline/baseline-aws.json --baseline reports/gcs-baseline/baseline-gcs.json --run-dir reports/synthetic
+```
+
+`--node-address` is the address of one front-end node. Stage S5 sends its requests to that node only, and keeps the normal host name. Without it, the projection is not verified. If the storage has no load balancer, add `--node-addresses` with the address of every node, so the test spreads its connections over all of them.
+
+The command runs the compatibility and concurrency checks, then stages S0 to S7, then writes the report. It deletes every object it wrote, unless you add `--keep-objects`.
+
+### Test a store built for 10 TB/day
+
+Some stores are built for 10 TB/day only. Do not test them above that. Add `--max-tier 10TB`: stage S3 stops at the peak of the tier (9,000 GETs per second), the soak runs at 10 TB/day, and the report shows that tier alone.
+
+```bash
+byoc-s3 synthetic --max-tier 10TB --declared declared.yaml --node-address 10.0.0.11 --baseline reports/aws-baseline/baseline-aws.json --baseline reports/gcs-baseline/baseline-gcs.json --run-dir reports/synthetic-10tb
+```
+
+The default steps of S3 are then 2,600, 6,250 and 9,000 GETs per second. To measure the margin above the peak, give your own steps, for example `--s3-rates 2600,6250,9000,10800`. Each step takes 10 minutes.
+
+### Repeat only some stages
+
+A store may break a limit in one stage. You can repeat only that stage, and keep the rest of the first run. The stages need the data set, so a repeat always includes S0 and S1. The objects of the first run were deleted at its end, so S1 builds the data set again, which takes about an hour.
+
+Run the stages you need. Add `--run-all-steps`, so the steps go on after a failure and show the whole curve. A step that the client limited still stops them.
+
+```bash
+byoc-s3 synthetic --max-tier 10TB --only s0,s1,s4,s5 --run-all-steps --node-address 10.0.0.11 --run-dir reports/synthetic-10tb-s4
+```
+
+Then build the report from the first run, with the new stages in place of the old ones:
+
+```bash
+byoc-s3 synthetic-report --run-dir reports/synthetic-10tb --replace-from reports/synthetic-10tb-s4 --replace-stages s4,s5 --baseline reports/aws-baseline/baseline-aws.json --baseline reports/gcs-baseline/baseline-gcs.json
+```
+
+The report uses the new stages. It keeps the old ones in a section named "Earlier attempts of repeated stages", graded the same way, so nothing is hidden. Both runs must use the same profile.
+
+Do not run a repeat while another test loads the same store. Both would change each other's latencies.
+
+### Run the test with two clients
+
+Both clients use the same bucket. Build the data set first. Each client writes half of it:
+
+```bash
+byoc-s3 synthetic --phase build --clients 2 --client-index 0 --run-dir reports/synthetic
+byoc-s3 synthetic --phase build --clients 2 --client-index 1 --run-dir reports/synthetic-2 --keep-objects
+```
+
+Then choose one Unix time a few minutes ahead. Start the measurement on both clients with the same `--soak-start-at`. The second client needs `--soak-tier`, the tier of the soak:
+
+```bash
+byoc-s3 synthetic --phase measure --clients 2 --client-index 0 --soak-start-at 1795700000 --second-run-dir reports/synthetic-2 --declared declared.yaml --node-address 10.0.0.11 --baseline reports/aws-baseline/baseline-aws.json --baseline reports/gcs-baseline/baseline-gcs.json --run-dir reports/synthetic
+byoc-s3 synthetic --phase measure --clients 2 --client-index 1 --soak-start-at 1795700000 --soak-tier 100TB --run-dir reports/synthetic-2
+```
+
+### The stages
+
+| Stage | What it does | Time |
+|---|---|---|
+| S0 pre-flight | Checks the round trip, the network card and the CPU. Measures the path ceiling with large reads. It stops the test if the card is slower than 10 GbE. | 10 min |
+| S1 build | Writes the search data set: 17,600 objects of 256 MB. | 1.2 to 3 hours |
+| S2 cold probe | Reads ranges that no read used before, at 1,000 GETs per second. Information only. | 5 min |
+| S3 request-rate steps | Search reads at 2,600, 6,250, 12,500, 18,750 and 25,000 GETs per second, then 6,250 more per step. The 10 TB/day ingestion runs in the background. | 60 to 80 min |
+| S4 throughput steps | Large reads at 265, 530, 795 and 1,060 MB/s for one client. Each step is a burst of 60 seconds. | 4 min |
+| S5 node probe | The two top steps of S4 through one node. | 2 min |
+| S6 tier soak | Search, ingestion, merges, deletes and consistency probes at the rate of the highest tier that passed S3. | 60 min, or 90 min for 100 TB/day with one client |
+| S7 ingestion peak | Indexer writes at the peak ratio, with the search base. 10 TB/day only. | 15 min |
+
+After each step of S3 and S4, the test checks the pass limits. It stops the steps when a limit breaks, or when the client becomes the limit. A step where the client was the limit is not a storage result.
+
+The steps of S4 and S5 are bursts, not long loads. A searcher burst in BYOC lasts 4 seconds at the median and 44 seconds at the longest, so each step lasts 60 seconds. Change this with `--burst-step-seconds`. To run only some rates, use `--s4-rates`, for example `--s4-rates 265,530`. The steps are named `s4-burst-265` and so on. A baseline measured with the older 10-minute steps has no limit for them, so the latency of S4 shows as not verified until you measure the baselines again with the burst steps.
+
+### Read the synthetic report
+
+Open `synthetic-report.html` in the run directory. The same report is in Markdown and JSON.
+
+Each tier has one result:
+
+- **FIT:** every measured check passes, and every projected check fits.
+- **NO FIT:** a measured check fails, or a projected check does not fit. The report names the check and the number of nodes needed.
+- **NOT VERIFIED:** the measured checks pass, but evidence is missing. For example, you gave no node probe address or no baseline.
+
+The report also shows four flags: cache-assisted, short-stroke, client-limited and backend-risk. A flag never changes the result. It tells you how to read it.
+
+To build the report again, for example after you add a baseline, run:
+
+```bash
+byoc-s3 synthetic-report --run-dir reports/synthetic --declared declared.yaml --baseline reports/aws-baseline/baseline-aws.json --baseline reports/gcs-baseline/baseline-gcs.json
+```
+
 ## Clean up runs from before this version
 
 Earlier versions did not delete anything. Give `cleanup` every old run directory at once. It reads the bucket and the address from each run, so you only need the keys:

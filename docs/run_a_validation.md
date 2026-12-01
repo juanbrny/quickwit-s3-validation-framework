@@ -607,9 +607,9 @@ To publish a new version for both `linux/amd64` and `linux/arm64`, log in to the
 
 ```bash
 docker login ghcr.io -u <github-user>
-docker buildx build --platform linux/amd64,linux/arm64 --build-arg SOURCE_COMMIT=$(git rev-parse HEAD) -t ghcr.io/juanbrny/byoc-s3-validation:latest -t ghcr.io/juanbrny/byoc-s3-validation:$(git rev-parse --short HEAD) --push .
+docker buildx build --platform linux/amd64,linux/arm64 --build-arg SOURCE_COMMIT=$(git rev-parse HEAD) -t ghcr.io/juanbrny/byoc-s3-validation:latest -t ghcr.io/juanbrny/byoc-s3-validation:$(git describe --tags --exact-match) -t ghcr.io/juanbrny/byoc-s3-validation:$(git rev-parse --short HEAD) --push .
 ```
 
-Publish only from a commit that is pushed, so the commit in each run record can be found.
+Publish only from a commit that is pushed and that carries a release tag, such as `v2.0.0`. Every image and every other artifact uses that tag, so a run record points to one version of the tool. `git describe --tags --exact-match` fails on a commit without a tag, which stops a build by mistake.
 
 The load engine compiles on the build machine's own architecture for each target, so the build takes a few minutes for each platform.

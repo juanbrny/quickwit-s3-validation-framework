@@ -1,0 +1,121 @@
+# SMOKE profile: a copy of search-profile-v1 with a 100 GB data set and a 10 GB read pool.
+# It checks that the stages run on real storage. Its results are never a baseline or a verdict.
+profile: search-profile-v1-smoke
+version: 1
+date: 2026-11-25
+constants:
+  safety_margin: 1.25
+  link_payload_mb_s: 1060
+  compression: 4.8
+  retention_days: 3
+  logical_split_bytes: 4000000000
+  max_storage_bytes: 5000000000000
+  calibration_tolerance: 0.2
+  consistency_deadline_s: 30
+  multipart_threshold_bytes: 134217728
+search_dataset:
+  objects: 400
+  object_bytes: 256000000
+  prefixes: 64
+  read_alignment_bytes: 4096
+ingestion_space:
+  max_bytes: 490000000000
+  read_pool_bytes: 10000000000
+  object_ttl_s: 60
+  max_delete_wait_s: 300
+  commit_timeout_s: 60
+  delete_batch: 10
+reads:
+  small_bytes: 28000
+  large_bytes: 1000000
+  size_jitter: 0.5
+  base_large_share: 0.01
+  burst_large_share: 0.5
+  overall_large_share: 0.07
+  searched_share: 0.6
+  gets_per_searched_split: 9
+  gets_per_searched_split_spread: 2
+  aggregation_large_read_weight: 4
+families:
+- name: single_term_lookup
+  weight: 0.5
+  aggregation: false
+- name: multi_term_phrase
+  weight: 0.3
+  aggregation: false
+- name: timestamp_range_aggregation
+  weight: 0.2
+  aggregation: true
+windows:
+  recent_share: 0.8
+  recent_window_s: 3600
+  buckets:
+  - weight: 0.5
+    min_s: 60
+    max_s: 900
+  - weight: 0.3
+    min_s: 900
+    max_s: 3600
+  - weight: 0.15
+    min_s: 3600
+    max_s: 21600
+  - weight: 0.05
+    min_s: 21600
+    max_s: 86400
+tiers:
+  10TB:
+    raw_bytes_per_day: 10000000000000
+    searchers:
+      count: 3
+      vcpus: 16
+    fan_out_target: 70
+    query_qps: 8
+    search:
+      base_get_rate: 2600
+      base_read_mb_s: 100
+      average_get_rate: 2900
+      average_read_mb_s: 220
+      burst_read_mb_s: 3180
+      peak_get_rate: 9000
+    ingestion:
+      indexer_put_rate: 1.3
+      indexer_put_bytes: 24000000
+      indexer_mb_s: 30
+      merge_get_rate: 1.3
+      merge_get_bytes: 75000000
+      merge_read_mb_s: 100
+      merge_put_rate: 0.13
+      merge_put_bytes: 800000000
+      merge_write_mb_s: 100
+      total_write_mb_s: 130
+      delete_objects_per_s: 1.4
+      peak_ratio: 3.5
+      peak_minutes: 15
+  100TB:
+    raw_bytes_per_day: 100000000000000
+    searchers:
+      count: 7
+      vcpus: 64
+    fan_out_target: 650
+    query_qps: 8
+    search:
+      base_get_rate: 25000
+      base_read_mb_s: 950
+      average_get_rate: 28000
+      average_read_mb_s: 2700
+      burst_read_mb_s: 7420
+      peak_get_rate: 40000
+    ingestion:
+      indexer_put_rate: 12.5
+      indexer_put_bytes: 24000000
+      indexer_mb_s: 300
+      merge_get_rate: 13.5
+      merge_get_bytes: 75000000
+      merge_read_mb_s: 1010
+      merge_put_rate: 1.3
+      merge_put_bytes: 800000000
+      merge_write_mb_s: 1010
+      total_write_mb_s: 1310
+      delete_objects_per_s: 14
+      peak_ratio: 2
+      peak_minutes: 15

@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "provider": "aws",
+  "name": "AWS S3",
+  "region": "us-east-1",
+  "run_id": "3694fad86b564ffcb5db5fbf4703b414",
+  "machine": "m5a.8xlarge",
+  "profile": "search-profile-v1",
+  "clients": 1,
+  "date": "2026-11-25",
+  "p99_s": {
+    "s3-2600": {
+      "get_range_small": 0.2106423620471409,
+      "get_range_large": 0.2837047199147204
+    },
+    "s3-6250": {
+      "get_range_small": 1.6195468071838637,
+      "get_range_large": 2.531481580468205
+    },
+    "s3-12500": {
+      "get_range_small": 0.5884406022571701,
+      "get_range_large": 0.5884406022571701
+    },
+    "s4-265": {
+      "get_range_small": 0.23378035395963412,
+      "get_range_large": 1.2388101178795967
+    },
+    "s4-530": {
+      "get_range_small": 0.2795120393248478,
+      "get_range_large": 1.5033610462461582
+    },
+    "s4-795": {
+      "get_range_small": 0.2518478357431409,
+      "get_range_large": 1.5033610462461582
+    },
+    "s4-1060": {
+      "get_range_small": 0.27538131953186973,
+      "get_range_large": 1.3345503238418055
+    },
+    "s6-10TB-soak-search": {
+      "get_range_small": 0.198463911751163,
+      "get_range_large": 0.2795120393248478
+    },
+    "s6-10TB-soak": {
+      "indexer_put": 0.406008704,
+      "merge_put": 32.804836852,
+      "merge_get": 1.409953145,
+      "delete": 0.246969121
+    },
+    "s7-10TB-search": {
+      "get_range_small": 0.19264132762373565,
+      "get_range_large": 0.26730211316156166
+    },
+    "s7-10TB": {
+      "indexer_put": 0.407127398,
+      "merge_put": 13.111956756,
+      "merge_get": 1.6455945079999998,
+      "delete": 0.242252089
+    }
+  }
+}

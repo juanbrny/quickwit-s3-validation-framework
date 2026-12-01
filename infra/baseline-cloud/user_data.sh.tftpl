@@ -1,0 +1,20 @@
+#!/bin/bash
+cat > /etc/baseline.env <<'ENVEOF'
+CLOUD=${cloud}
+BUCKET=${bucket}
+REGION=${region}
+PROVIDER=${provider}
+ENDPOINT=${endpoint}
+INSTANCE_TYPE=${instance_type}
+RUN_MODE=${run_mode}
+MAX_MINUTES=${max_minutes}
+WAIT_FOR=${wait_for}
+QW_S3_ACCESS_KEY=${access_key}
+QW_S3_SECRET_KEY=${secret_key}
+ENVEOF
+chmod 600 /etc/baseline.env
+echo '${body}' | base64 -d > /opt-bootstrap.sh
+chmod 700 /opt-bootstrap.sh
+if [ "${run_mode}" != none ]; then
+  nohup /opt-bootstrap.sh > /dev/null 2>&1 &
+fi

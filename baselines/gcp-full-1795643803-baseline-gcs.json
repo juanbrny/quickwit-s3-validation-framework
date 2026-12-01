@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "provider": "gcs",
+  "name": "Google Cloud Storage",
+  "region": "us-central1",
+  "run_id": "902ece8889114936a4c57ddf872f3389",
+  "machine": "n2-standard-16",
+  "profile": "search-profile-v1",
+  "clients": 1,
+  "date": "2026-11-25",
+  "p99_s": {
+    "s3-2600": {
+      "get_range_small": 0.2594599365784772,
+      "get_range_large": 0.2795120393248478
+    },
+    "s3-6250": {
+      "get_range_small": 1.2024655952627794,
+      "get_range_large": 1.572032135876982
+    },
+    "s3-12500": {
+      "get_range_small": 1.0516670787219167,
+      "get_range_large": 1.0674420849027453
+    },
+    "s3-18750": {
+      "get_range_small": 0.9061870604156708,
+      "get_range_large": 1.1162011047477145
+    },
+    "s3-25000": {
+      "get_range_small": 0.816498818782141,
+      "get_range_large": 0.9475802127814852
+    },
+    "s4-265": {
+      "get_range_small": 0.17100984943538058,
+      "get_range_large": 0.47066510126543376
+    },
+    "s4-530": {
+      "get_range_small": 0.23378035395963412,
+      "get_range_large": 0.47066510126543376
+    },
+    "s4-795": {
+      "get_range_small": 0.23728705926902863,
+      "get_range_large": 0.5146455845515688
+    },
+    "s4-1060": {
+      "get_range_small": 0.24445906063543493,
+      "get_range_large": 0.49216431826044904
+    },
+    "s6-10TB-soak-search": {
+      "get_range_small": 0.1308074152583385,
+      "get_range_large": 0.16353962511214853
+    },
+    "s6-10TB-soak": {
+      "indexer_put": 4.074694584,
+      "merge_put": 17.571862014,
+      "merge_get": 1.083779135,
+      "delete": 4.09421099
+    },
+    "s7-10TB-search": {
+      "get_range_small": 0.11962890034795665,
+      "get_range_large": 0.14956388731361517
+    },
+    "s7-10TB": {
+      "indexer_put": 4.069835156,
+      "merge_put": 18.394918905,
+      "merge_get": 1.150452963,
+      "delete": 4.034931894
+    }
+  }
+}

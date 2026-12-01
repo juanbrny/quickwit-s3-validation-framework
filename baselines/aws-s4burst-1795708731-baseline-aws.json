@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "provider": "aws",
+  "name": "AWS S3",
+  "region": "us-east-1",
+  "run_id": "13e1c94c51814381bc880461b27dcd48",
+  "machine": "m5a.8xlarge",
+  "profile": "search-profile-v1",
+  "clients": 1,
+  "date": "2026-11-26",
+  "p99_s": {
+    "s4-burst-265": {
+      "get_range_small": 0.25562555327928793,
+      "get_range_large": 0.7467226199172718
+    },
+    "s4-burst-530": {
+      "get_range_small": 0.2202641628516159,
+      "get_range_large": 1.3345503238418055
+    },
+    "s4-burst-795": {
+      "get_range_small": 0.20752942073609945,
+      "get_range_large": 1.4164430702004815
+    },
+    "s4-burst-1060": {
+      "get_range_small": 0.20144087042743045,
+      "get_range_large": 1.3545685786994324
+    }
+  }
+}

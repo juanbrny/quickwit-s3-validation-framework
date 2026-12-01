@@ -1,0 +1,7 @@
+# State and variable files hold the test keys. Never commit them.
+*.tfstate*
+*.tfvars
+.terraform/
+.terraform.lock.hcl
+code.tgz
+!example.tfvars

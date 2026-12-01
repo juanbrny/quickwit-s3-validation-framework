@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "provider": "aws",
+  "name": "AWS S3",
+  "region": "us-east-1",
+  "run_id": "fdbc0038fa124b1bb69a3ff5ace47339",
+  "machine": "m5a.8xlarge",
+  "profile": "search-profile-v1",
+  "clients": 1,
+  "date": "2026-11-25",
+  "p99_s": {
+    "s6-100TB-search-search": {
+      "get_range_small": 0.841177495579831,
+      "get_range_large": 1.965404986084558
+    },
+    "s6-100TB-ingestion": {
+      "indexer_put": 0.766632803,
+      "merge_put": 26.204831975,
+      "merge_get": 2.195590009,
+      "delete": 0.260433585
+    }
+  }
+}

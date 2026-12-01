@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "provider": "gcs",
+  "name": "Google Cloud Storage",
+  "region": "us-central1",
+  "run_id": "502c1d172ebe42a0abe94ff7dfa123da",
+  "machine": "n2-standard-16",
+  "profile": "search-profile-v1",
+  "clients": 1,
+  "date": "2026-11-26",
+  "p99_s": {
+    "s4-burst-265": {
+      "get_range_small": 0.26335183562715436,
+      "get_range_large": 0.3546967382985793
+    },
+    "s4-burst-530": {
+      "get_range_small": 0.26730211316156166,
+      "get_range_large": 0.7356873102633222
+    },
+    "s4-burst-795": {
+      "get_range_small": 0.2795120393248478,
+      "get_range_large": 0.6339176480477368
+    },
+    "s4-burst-1060": {
+      "get_range_small": 0.2837047199147204,
+      "get_range_large": 0.662873976094379
+    }
+  }
+}

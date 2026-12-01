@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "provider": "gcs",
+  "name": "Google Cloud Storage",
+  "region": "us-central1",
+  "run_id": "de4d5573c9734442b3a6d533d84ca423",
+  "machine": "n2-standard-16",
+  "profile": "search-profile-v1",
+  "clients": 1,
+  "date": "2026-11-26",
+  "p99_s": {
+    "s6-100TB-search-search": {
+      "get_range_small": 0.7808316957708352,
+      "get_range_large": 0.9197798663219058
+    },
+    "s6-100TB-ingestion": {
+      "indexer_put": 4.774081209,
+      "merge_put": 30.60291388,
+      "merge_get": 14.810183736,
+      "delete": 4.714929977
+    }
+  }
+}

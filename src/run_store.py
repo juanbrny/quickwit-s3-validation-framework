@@ -266,6 +266,9 @@ class RunSession:
                 "fanout": ["fanout.json"],
                 "put-fanout": ["put-fanout.json"],
                 "load": ["ingest_merge.jsonl", "query.jsonl", "consistency.jsonl"],
+                "synthetic": ["synthetic.json"],
+                "synthetic-build": ["synthetic.json"],
+                "synthetic-measure": ["synthetic.json"],
             }
             self.record["artifacts"] = {
                 name: digest(self.path / name)

@@ -28,6 +28,10 @@ pub struct Connection {
     pub prefix: String,
     /// A private certificate authority (CA) bundle, in PEM format.
     pub ca_bundle: Option<String>,
+    /// Send every connection to the endpoint host to these front-end node
+    /// addresses, in turn. The request keeps the normal host name.
+    #[serde(default)]
+    pub node_addresses: Vec<String>,
 }
 
 /// The `storage.s3` settings of the flavor under test.

@@ -10,22 +10,31 @@
 //! run the test machine, not S3, set the response times. This engine uses
 //! every core, and the same S3 library as BYOC.
 
+mod catalogue;
 mod config;
+mod dataset;
+mod ingestion;
+mod monitor;
+mod profile;
+mod queries;
 mod results;
 mod s3;
+mod scheduler;
+mod stats;
+mod synthetic;
 mod workload;
 
 use bytes::Bytes;
 use serde_json::json;
-use std::io::Read;
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static STOP: OnceLock<CancellationToken> = OnceLock::new();
+pub(crate) static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) static STOP: OnceLock<CancellationToken> = OnceLock::new();
 
 /// Raise the open-file limit to the hard limit. Every request in flight holds
 /// a socket, and a socket needs a file descriptor.
@@ -50,7 +59,7 @@ fn raise_file_limit() -> u64 {
     }
 }
 
-fn cpu_seconds() -> (f64, f64, u64) {
+pub(crate) fn cpu_seconds() -> (f64, f64, u64) {
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
         libc::getrusage(libc::RUSAGE_SELF, &mut usage);
@@ -69,20 +78,38 @@ fn percentile(sorted: &[f32], pct: f64) -> f64 {
     sorted[index.min(sorted.len() - 1)] as f64
 }
 
-fn fail(message: &str) -> ! {
+pub(crate) fn fail(message: &str) -> ! {
     println!("{}", json!({"event": "error", "message": message}));
     std::process::exit(2);
 }
 
 fn main() {
     let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
+    // The settings are one line. The older callers close the input after it. The
+    // step scheduler keeps it open, and sends one command line after each step.
+    if std::io::stdin().lock().read_line(&mut input).is_err() {
         fail("cannot read the settings from standard input");
     }
-    let settings: config::Settings = serde_json::from_str(&input).unwrap_or_else(|e| fail(&format!("invalid settings: {e}")));
-    if let Err(e) = settings.check() {
-        fail(&e);
-    }
+    let document: serde_json::Value = serde_json::from_str(&input).unwrap_or_else(|e| fail(&format!("invalid settings: {e}")));
+    // The synthetic test names a mode. The original workload has none.
+    let synthetic: Option<synthetic::Settings> = if document.get("mode").is_some() {
+        let settings: synthetic::Settings = serde_json::from_value(document.clone()).unwrap_or_else(|e| fail(&format!("invalid settings: {e}")));
+        if let Err(e) = settings.check() {
+            fail(&e);
+        }
+        Some(settings)
+    } else {
+        None
+    };
+    let settings = if synthetic.is_some() {
+        None
+    } else {
+        let settings: config::Settings = serde_json::from_value(document).unwrap_or_else(|e| fail(&format!("invalid settings: {e}")));
+        if let Err(e) = settings.check() {
+            fail(&e);
+        }
+        Some(settings)
+    };
     let file_limit = raise_file_limit();
     // A quarter of the cores for uploads and merges, the rest for searches.
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -96,7 +123,11 @@ fn main() {
     };
     let ingest = pool("ingest", cores / 4);
     let search = pool("search", cores - cores / 4);
-    let summary = search.block_on(run(settings, file_limit, ingest.handle().clone()));
+    let summary = match (synthetic, settings) {
+        (Some(settings), _) => search.block_on(synthetic::run(settings, file_limit, ingest.handle().clone())),
+        (None, Some(settings)) => search.block_on(run(settings, file_limit, ingest.handle().clone())),
+        (None, None) => unreachable!("one of the two settings is always present"),
+    };
     println!("{summary}");
     // Do not wait for requests that were cut off at the end of the run.
     ingest.shutdown_timeout(Duration::from_secs(1));

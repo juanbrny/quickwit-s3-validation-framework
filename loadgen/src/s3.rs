@@ -20,12 +20,14 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
 use aws_sdk_s3::Client;
 use aws_smithy_http_client::tls::{self, TlsContext, TrustStore};
+use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 use aws_smithy_types::retry::RetryConfig;
 use aws_smithy_types::timeout::TimeoutConfig;
 use base64::Engine;
 use bytes::Bytes;
 use md5::{Digest, Md5};
 use std::error::Error;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -140,6 +142,18 @@ pub struct Store {
     permits: Arc<Semaphore>,
 }
 
+/// When the SDK computes a checksum. A flavor with `crc32c` asks for that checksum on every
+/// upload, so the SDK must compute it: with `WhenRequired`, it sends the algorithm name without
+/// the value, and real AWS S3 refuses the request (a mock server does not). Other flavors send no
+/// checksum the SDK would add on its own.
+pub fn checksum_calculation(settings: &StorageSettings) -> RequestChecksumCalculation {
+    if settings.checksum_algorithm == "crc32c" {
+        RequestChecksumCalculation::WhenSupported
+    } else {
+        RequestChecksumCalculation::WhenRequired
+    }
+}
+
 pub fn build_client(connection: &Connection, settings: &StorageSettings) -> Result<Client, String> {
     let trust = match &connection.ca_bundle {
         // Like boto3's `verify=<path>`: the bundle replaces the system roots.
@@ -153,10 +167,20 @@ pub fn build_client(connection: &Connection, settings: &StorageSettings) -> Resu
         .with_trust_store(trust)
         .build()
         .map_err(|e| format!("cannot set up TLS: {e}"))?;
-    let http = aws_smithy_http_client::Builder::new()
+    let builder = aws_smithy_http_client::Builder::new()
         .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::Ring))
-        .tls_context(tls_context)
-        .build_https();
+        .tls_context(tls_context);
+    // With node addresses, every connection to the endpoint host goes to one of
+    // them. The request keeps the normal host name, so the certificate and the
+    // signature stay valid. Every other lookup is cached for a short time.
+    let node = if connection.node_addresses.is_empty() {
+        None
+    } else {
+        let host = endpoint_host(connection.endpoint.as_deref())
+            .ok_or("node addresses need an endpoint with a host name")?;
+        Some(NodeResolver::new(host, &connection.node_addresses)?)
+    };
+    let http = builder.build_with_resolver(EngineResolver::new(node));
     let credentials = Credentials::new(
         &connection.access_key,
         &connection.secret_key,
@@ -173,7 +197,7 @@ pub fn build_client(connection: &Connection, settings: &StorageSettings) -> Resu
         // The SDK adds a CRC32 checksum to every upload by default. With
         // `WhenRequired`, only the checksum the flavor selects is sent. This
         // is the same rule `boto_config()` applies on the Python side.
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .request_checksum_calculation(checksum_calculation(settings))
         .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
         // Three attempts in standard mode, the same as the Python engine.
         .retry_config(RetryConfig::standard().with_max_attempts(3))
@@ -187,6 +211,104 @@ pub fn build_client(connection: &Connection, settings: &StorageSettings) -> Resu
         config = config.endpoint_url(endpoint);
     }
     Ok(Client::from_conf(config.build()))
+}
+
+/// The host name of an endpoint URL, without scheme, port or path.
+pub fn endpoint_host(endpoint: Option<&str>) -> Option<String> {
+    let rest = endpoint?.split_once("://").map(|(_, r)| r)?;
+    let authority = rest.split('/').next()?;
+    let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(stripped) = host.strip_prefix('[') { stripped.split(']').next()? } else { host.split(':').next()? };
+    if host.is_empty() { None } else { Some(host.to_string()) }
+}
+
+/// Send every connection to the endpoint host to one of a fixed list of node
+/// addresses, taking them in turn. One address is the node probe (stage S5).
+/// Several addresses spread the connections over every front-end node, for a
+/// store with no load balancer.
+#[derive(Debug, Clone)]
+pub struct NodeResolver {
+    host: String,
+    addresses: Arc<Vec<std::net::IpAddr>>,
+    next: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl NodeResolver {
+    pub fn new(host: String, addresses: &[String]) -> Result<Self, String> {
+        let parsed = addresses
+            .iter()
+            .map(|a| a.parse::<std::net::IpAddr>().map_err(|_| format!("{a:?} is not an IP address")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if parsed.is_empty() {
+            return Err("node addresses must not be empty".into());
+        }
+        Ok(NodeResolver { host, addresses: Arc::new(parsed), next: Arc::new(std::sync::atomic::AtomicUsize::new(0)) })
+    }
+
+    /// The addresses for the next connection, the next node first.
+    pub fn rotate(&self) -> Vec<std::net::IpAddr> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.addresses.len();
+        (0..self.addresses.len()).map(|i| self.addresses[(start + i) % self.addresses.len()]).collect()
+    }
+
+    pub fn serves(&self, name: &str) -> bool {
+        name == self.host || name.strip_suffix(&self.host).is_some_and(|rest| rest.ends_with('.'))
+    }
+}
+
+
+/// How long the engine keeps a DNS answer. Short, so a store that changes its addresses is followed.
+const DNS_TTL: Duration = Duration::from_secs(30);
+
+/// The resolver of every connection of the engine.
+///
+/// A real BYOC node sits behind a caching DNS service (node-local DNS in Kubernetes). A test
+/// machine often does not, and each new connection then waits for a lookup. At 18,000 requests
+/// per second the resolver of a cloud network refuses lookups ("Name or service not known"), and
+/// the test would measure the resolver, not the storage. So the engine keeps each answer for
+/// `DNS_TTL`, and takes the addresses it holds in turn, to spread the connections.
+#[derive(Debug, Clone)]
+pub struct EngineResolver {
+    node: Option<NodeResolver>,
+    cache: Arc<std::sync::Mutex<std::collections::HashMap<String, (Instant, Vec<std::net::IpAddr>)>>>,
+    next: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl EngineResolver {
+    pub fn new(node: Option<NodeResolver>) -> Self {
+        EngineResolver { node, cache: Default::default(), next: Default::default() }
+    }
+
+    /// The cached addresses of a name, if they are still fresh, taken in turn.
+    fn cached(&self, name: &str) -> Option<Vec<std::net::IpAddr>> {
+        let cache = self.cache.lock().unwrap();
+        let (at, addresses) = cache.get(name)?;
+        if at.elapsed() > DNS_TTL || addresses.is_empty() {
+            return None;
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % addresses.len();
+        Some((0..addresses.len()).map(|i| addresses[(start + i) % addresses.len()]).collect())
+    }
+}
+
+impl ResolveDns for EngineResolver {
+    fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
+        if let Some(node) = self.node.as_ref().filter(|n| n.serves(name)) {
+            return DnsFuture::ready(Ok(node.rotate()));
+        }
+        if let Some(addresses) = self.cached(name) {
+            return DnsFuture::ready(Ok(addresses));
+        }
+        DnsFuture::new(async move {
+            let found: Vec<std::net::IpAddr> = tokio::net::lookup_host((name, 0))
+                .await
+                .map_err(ResolveDnsError::new)?
+                .map(|a| a.ip())
+                .collect();
+            self.cache.lock().unwrap().insert(name.to_string(), (Instant::now(), found));
+            Ok(self.cached(name).unwrap_or_default())
+        })
+    }
 }
 
 pub fn md5_base64(data: &[u8]) -> String {
@@ -353,5 +475,90 @@ impl Store {
             }
             Err(e) => Outcome::failed("delete_objects_bulk", started, 0, classify(&e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flavor(checksum: &str) -> StorageSettings {
+        StorageSettings {
+            force_path_style: false,
+            disable_multi_object_delete: false,
+            disable_multipart_upload: false,
+            checksum_algorithm: checksum.into(),
+            multipart_threshold_bytes: 1,
+            multipart_part_bytes: 1,
+            multipart_concurrency: 1,
+            max_concurrency: 1,
+        }
+    }
+
+    #[test]
+    fn a_crc32c_flavor_has_the_sdk_compute_the_checksum() {
+        assert!(matches!(checksum_calculation(&flavor("crc32c")), RequestChecksumCalculation::WhenSupported));
+        assert!(matches!(checksum_calculation(&flavor("md5")), RequestChecksumCalculation::WhenRequired));
+        assert!(matches!(checksum_calculation(&flavor("disabled")), RequestChecksumCalculation::WhenRequired));
+    }
+
+    #[test]
+    fn the_host_of_an_endpoint_has_no_scheme_port_or_path() {
+        assert_eq!(endpoint_host(Some("https://s3.example.test:9000/x")).as_deref(), Some("s3.example.test"));
+        assert_eq!(endpoint_host(Some("http://127.0.0.1:9100")).as_deref(), Some("127.0.0.1"));
+        assert_eq!(endpoint_host(Some("http://[::1]:9100")).as_deref(), Some("::1"));
+        assert_eq!(endpoint_host(Some("not a url")), None);
+        assert_eq!(endpoint_host(None), None);
+    }
+
+    #[test]
+    fn connections_take_the_node_addresses_in_turn() {
+        let r = NodeResolver::new("s3.example.test".into(), &["10.0.0.1".into(), "10.0.0.2".into(), "10.0.0.3".into()]).unwrap();
+        let firsts: Vec<String> = (0..6).map(|_| r.rotate()[0].to_string()).collect();
+        assert_eq!(firsts, ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.1", "10.0.0.2", "10.0.0.3"]);
+        assert_eq!(r.rotate().len(), 3, "the other nodes stay as a fallback");
+    }
+
+    #[test]
+    fn the_node_resolver_serves_the_endpoint_host_and_its_bucket_names_only() {
+        let r = NodeResolver::new("s3.example.test".into(), &["10.0.0.1".into()]).unwrap();
+        assert!(r.serves("s3.example.test"));
+        assert!(r.serves("bucket.s3.example.test"), "virtual-hosted style adds the bucket name");
+        assert!(!r.serves("evil-s3.example.test"));
+        assert!(!r.serves("example.test"));
+    }
+
+    #[tokio::test]
+    async fn a_dns_answer_is_kept_and_taken_in_turn() {
+        let resolver = EngineResolver::new(None);
+        // A name that cannot be resolved: only the cache can answer.
+        let addresses: Vec<std::net::IpAddr> = vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()];
+        resolver.cache.lock().unwrap().insert("store.invalid".into(), (Instant::now(), addresses));
+        let first = resolver.resolve_dns("store.invalid").await.unwrap();
+        let second = resolver.resolve_dns("store.invalid").await.unwrap();
+        assert_eq!(first[0].to_string(), "10.0.0.1");
+        assert_eq!(second[0].to_string(), "10.0.0.2", "the next connection starts with the next address");
+        assert_eq!(first.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_old_dns_answer_is_looked_up_again() {
+        let resolver = EngineResolver::new(None);
+        let old = Instant::now() - DNS_TTL - Duration::from_secs(1);
+        resolver.cache.lock().unwrap().insert("store.invalid".into(), (old, vec!["10.0.0.1".parse().unwrap()]));
+        assert!(resolver.resolve_dns("store.invalid").await.is_err(), "the stale answer is not used");
+    }
+
+    #[tokio::test]
+    async fn the_node_address_wins_over_the_cache_for_the_endpoint_host() {
+        let node = NodeResolver::new("s3.example.test".into(), &["10.9.9.9".into()]).unwrap();
+        let resolver = EngineResolver::new(Some(node));
+        assert_eq!(resolver.resolve_dns("bucket.s3.example.test").await.unwrap()[0].to_string(), "10.9.9.9");
+    }
+
+    #[test]
+    fn a_bad_node_address_is_refused() {
+        assert!(NodeResolver::new("h".into(), &["not-an-ip".into()]).unwrap_err().contains("not an IP address"));
+        assert!(NodeResolver::new("h".into(), &[]).is_err());
     }
 }

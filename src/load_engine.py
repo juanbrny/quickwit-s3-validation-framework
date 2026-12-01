@@ -81,9 +81,8 @@ def engine_digest(binary):
     return h.hexdigest()
 
 
-def engine_settings(cfg, bucket, prefix, op_mix, constants, profiles, duration_s,
-                    out_dir, merged_cap_bytes, multipart_threshold, part_bytes):
-    """The JSON document the engine reads on standard input."""
+def connection_settings(cfg, bucket, prefix):
+    """The connection section of the engine settings. Refuses to skip TLS checks."""
     verify = cfg.verify_tls
     if verify is False:
         raise ValueError(
@@ -92,26 +91,37 @@ def engine_settings(cfg, bucket, prefix, op_mix, constants, profiles, duration_s
             " certificate authority, instead of --insecure-skip-tls-verify."
         )
     return {
-        "connection": {
-            "endpoint": cfg.endpoint_url,
-            "region": cfg.region,
-            "access_key": cfg.access_key,
-            "secret_key": cfg.secret_key,
-            "session_token": cfg.session_token,
-            "bucket": bucket,
-            "prefix": prefix,
-            "ca_bundle": verify if isinstance(verify, str) else None,
-        },
-        "storage": {
-            "force_path_style": cfg.force_path_style,
-            "disable_multi_object_delete": cfg.disable_multi_object_delete,
-            "disable_multipart_upload": cfg.disable_multipart_upload,
-            "checksum_algorithm": cfg.checksum_algorithm,
-            "multipart_threshold_bytes": multipart_threshold,
-            "multipart_part_bytes": part_bytes,
-            "multipart_concurrency": 10,
-            "max_concurrency": cfg.max_concurrency,
-        },
+        "endpoint": cfg.endpoint_url,
+        "region": cfg.region,
+        "access_key": cfg.access_key,
+        "secret_key": cfg.secret_key,
+        "session_token": cfg.session_token,
+        "bucket": bucket,
+        "prefix": prefix,
+        "ca_bundle": verify if isinstance(verify, str) else None,
+    }
+
+
+def storage_settings(cfg, multipart_threshold, part_bytes):
+    """The `storage.s3` section of the engine settings, for the flavor under test."""
+    return {
+        "force_path_style": cfg.force_path_style,
+        "disable_multi_object_delete": cfg.disable_multi_object_delete,
+        "disable_multipart_upload": cfg.disable_multipart_upload,
+        "checksum_algorithm": cfg.checksum_algorithm,
+        "multipart_threshold_bytes": multipart_threshold,
+        "multipart_part_bytes": part_bytes,
+        "multipart_concurrency": 10,
+        "max_concurrency": cfg.max_concurrency,
+    }
+
+
+def engine_settings(cfg, bucket, prefix, op_mix, constants, profiles, duration_s,
+                    out_dir, merged_cap_bytes, multipart_threshold, part_bytes):
+    """The JSON document the engine reads on standard input."""
+    return {
+        "connection": connection_settings(cfg, bucket, prefix),
+        "storage": storage_settings(cfg, multipart_threshold, part_bytes),
         "workload": {
             "duration_s": duration_s,
             "indexers": op_mix.num_indexer_nodes,

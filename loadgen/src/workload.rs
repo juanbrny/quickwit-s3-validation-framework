@@ -106,6 +106,8 @@ pub struct Engine {
     pub fatal: Mutex<Option<String>>,
     pub payload: Bytes,
     pub md5_needed: bool,
+    /// Payload bytes moved, for the client's self-monitoring.
+    pub net: Arc<crate::monitor::NetCounters>,
     upload_seq: AtomicU64,
 }
 
@@ -130,12 +132,13 @@ impl Engine {
             fatal: Mutex::new(None),
             payload,
             md5_needed,
+            net: Arc::new(crate::monitor::NetCounters::default()),
             upload_seq: AtomicU64::new(0),
         }
     }
 
     /// Stop the run because the test machine hit a limit.
-    fn runner_fault(&self, op: &str) {
+    pub(crate) fn runner_fault(&self, op: &str) {
         let mut fatal = self.fatal.lock().unwrap();
         if fatal.is_none() {
             *fatal = Some(format!(
@@ -146,10 +149,17 @@ impl Engine {
         self.stop.cancel();
     }
 
-    fn record(&self, file: File, worker: &str, outcome: &Outcome) {
+    pub(crate) fn record(&self, file: File, worker: &str, outcome: &Outcome) {
         if outcome.runner_fault {
             self.runner_fault(outcome.op);
             return;
+        }
+        if outcome.ok {
+            match outcome.op {
+                "put_object" | "multipart_upload" => self.net.add_tx(outcome.bytes),
+                op if op.starts_with("get") => self.net.add_rx(outcome.bytes),
+                _ => {}
+            }
         }
         self.sink.write(
             file,
@@ -167,7 +177,7 @@ impl Engine {
 
     /// A slice of the shared random buffer, at a random offset. Every upload
     /// gets different bytes without allocating a new buffer each time.
-    async fn payload(&self, size: u64) -> (Bytes, Option<String>) {
+    pub(crate) async fn payload(&self, size: u64) -> (Bytes, Option<String>) {
         let size = (size as usize).clamp(1024, self.payload.len());
         let start = rand::random_range(0..=self.payload.len() - size);
         let data = self.payload.slice(start..start + size);
@@ -180,7 +190,7 @@ impl Engine {
         (data, md5)
     }
 
-    fn next_seq(&self) -> u64 {
+    pub(crate) fn next_seq(&self) -> u64 {
         self.upload_seq.fetch_add(1, Ordering::Relaxed)
     }
 }

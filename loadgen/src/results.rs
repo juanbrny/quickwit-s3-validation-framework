@@ -28,10 +28,31 @@ pub struct Row {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum File {
     IngestMerge,
     Query,
+    /// Writes that only set up a run: the search data set and the merge read
+    /// pool. They are never part of the measured load.
+    Build,
+    /// A 1% sample of the raw requests of the synthetic search steps.
+    Sample,
+    /// The client machine's own CPU, receive rate and send rate, every second.
+    Client,
+}
+
+impl File {
+    const ALL: [File; 5] = [File::IngestMerge, File::Query, File::Build, File::Sample, File::Client];
+
+    fn name(self) -> &'static str {
+        match self {
+            File::IngestMerge => "ingest_merge.jsonl",
+            File::Query => "query.jsonl",
+            File::Build => "build.jsonl",
+            File::Sample => "sample.jsonl",
+            File::Client => "client.jsonl",
+        }
+    }
 }
 
 pub fn now_epoch() -> f64 {
@@ -41,16 +62,26 @@ pub fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
+enum Message {
+    Row(File, Row),
+    Raw(File, String),
+}
+
 #[derive(Clone)]
 pub struct Sink {
-    tx: Sender<(File, Row)>,
+    tx: Sender<Message>,
 }
 
 impl Sink {
     pub fn write(&self, file: File, row: Row) {
         // The writer only stops after every sender is gone, so this cannot
         // fail while the workload runs.
-        let _ = self.tx.send((file, row));
+        let _ = self.tx.send(Message::Row(file, row));
+    }
+
+    /// Write one line that is already JSON.
+    pub fn write_raw(&self, file: File, line: String) {
+        let _ = self.tx.send(Message::Raw(file, line));
     }
 }
 
@@ -71,29 +102,47 @@ impl Writer {
 
 /// Create both result files. Refuses to overwrite: a run directory is write-once.
 pub fn open(dir: &Path) -> std::io::Result<(Sink, Writer)> {
-    let create = |name: &str| {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(name))
-            .map(|f| BufWriter::with_capacity(1 << 20, f))
-    };
-    let mut ingest = create("ingest_merge.jsonl")?;
-    let mut query = create("query.jsonl")?;
-    let (tx, rx) = mpsc::channel::<(File, Row)>();
+    open_with(dir, &[])
+}
+
+/// Create the two result files, and the extra files a mode needs.
+pub fn open_with(dir: &Path, extra: &[File]) -> std::io::Result<(Sink, Writer)> {
+    let mut files: Vec<Option<BufWriter<std::fs::File>>> = Vec::new();
+    for file in File::ALL {
+        let wanted = matches!(file, File::IngestMerge | File::Query) || extra.contains(&file);
+        files.push(if wanted {
+            Some(BufWriter::with_capacity(1 << 20, OpenOptions::new().write(true).create_new(true).open(dir.join(file.name()))?))
+        } else {
+            None
+        });
+    }
+    let (tx, rx) = mpsc::channel::<Message>();
     let closing = Arc::new(AtomicBool::new(false));
     let told = closing.clone();
     let handle = std::thread::spawn(move || -> std::io::Result<u64> {
         let mut written = 0u64;
         let mut flushed = Instant::now();
+        let flush_all = |files: &mut Vec<Option<BufWriter<std::fs::File>>>| -> std::io::Result<()> {
+            for f in files.iter_mut().flatten() {
+                f.flush()?;
+            }
+            Ok(())
+        };
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok((file, row)) => {
-                    let out = match file {
-                        File::IngestMerge => &mut ingest,
-                        File::Query => &mut query,
+                Ok(message) => {
+                    // A row for a file that was not opened goes to the load rows, so no evidence is lost.
+                    let (file, row, raw) = match message {
+                        Message::Row(file, row) => (file, Some(row), None),
+                        Message::Raw(file, line) => (file, None, Some(line)),
                     };
-                    serde_json::to_writer(&mut *out, &row)?;
+                    let index = if files[file as usize].is_some() { file as usize } else { File::IngestMerge as usize };
+                    let out = files[index].as_mut().expect("the load file is always open");
+                    match (row, raw) {
+                        (Some(row), _) => serde_json::to_writer(&mut *out, &row)?,
+                        (_, Some(line)) => out.write_all(line.as_bytes())?,
+                        _ => {}
+                    }
                     out.write_all(b"\n")?;
                     written += 1;
                 }
@@ -102,13 +151,11 @@ pub fn open(dir: &Path) -> std::io::Result<(Sink, Writer)> {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             if flushed.elapsed() >= Duration::from_secs(1) {
-                ingest.flush()?;
-                query.flush()?;
+                flush_all(&mut files)?;
                 flushed = Instant::now();
             }
         }
-        ingest.flush()?;
-        query.flush()?;
+        flush_all(&mut files)?;
         Ok(written)
     });
     Ok((Sink { tx }, Writer { handle, closing }))

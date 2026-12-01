@@ -1,10 +1,12 @@
 # Datadog BYOC Logs S3 Storage Provider Validation Framework
 
-This tool tests whether a storage system works well for [Datadog BYOC Logs](https://docs.datadoghq.com/byoc-logs/) (BYOC). BYOC is built on [Quickwit](https://github.com/quickwit-oss/quickwit), its open-source upstream project, so the same tests also apply to Quickwit.
+This tool tests whether a storage system works well for [Datadog BYOC Logs](https://docs.datadoghq.com/byoc-logs/) (BYOC). BYOC is built on [Quickwit](https://github.com/quickwit-oss/quickwit), its open-source upstream project, so the test also applies to Quickwit.
 
-BYOC keeps its data in object storage such as S3, the Simple Storage Service interface from Amazon Web Services (AWS). Many storage systems offer the same interface: SeaweedFS, NetApp StorageGRID, Ceph, MinIO, Scality, and others. This tool sends BYOC's real storage traffic to one of them. Then it reports whether BYOC would work well there, by comparing the results with a baseline from performance tests run on AWS S3.
+BYOC keeps its data in object storage such as S3, the Simple Storage Service interface from Amazon Web Services (AWS). Many storage systems offer the same interface: SeaweedFS, NetApp StorageGRID, Ceph, MinIO, Scality, and others. They do not all behave the same way under the traffic of BYOC.
 
-This is a storage-only test. It does not test search results, data durability or cost.
+This is a synthetic test, not a formal certification. It runs the S3 requests of BYOC, for search and ingestion together, at two tiers: 10 TB/day and 100 TB/day. It never sends more load than two 10 GbE client machines carry, and it never stores more than 5 TB. It measures what fits in that limit, and it projects the rest with a fixed formula. Every value in the report says if it is measured, projected or not verified.
+
+It is a storage-only test. It does not test search results, data durability or cost.
 
 ## Quick start
 
@@ -16,7 +18,7 @@ docker run --rm ghcr.io/juanbrny/byoc-s3-validation print-wrapper > ~/.local/bin
 chmod +x ~/.local/bin/byoc-s3
 ```
 
-Then run a short test:
+Then check that the connection works:
 
 ```bash
 export QW_S3_ENDPOINT=https://s3.example.com
@@ -24,22 +26,27 @@ export QW_S3_BUCKET=my-test-bucket
 export QW_S3_ACCESS_KEY=...
 export QW_S3_SECRET_KEY=...
 
-byoc-s3 validate --tier 100GB --duration-min 1 --levels 1,8,16 --repeats 1
+byoc-s3 compat --run-dir reports/compat-check
 ```
 
-This short run proves the connection works. **It is not a real result.** The command prints where it wrote `report.html`, in `reports/` under the current folder. Open that file in a browser to see what a report looks like.
+This short check proves the connection works. **It is not a result.** The real test takes most of a working day. [Run the synthetic test](docs/run_a_validation.md) explains it step by step, and [The test environment](docs/synthetic_test_environment.md) lists what the test machines and the storage need.
 
-You do not need an AWS account. The tool compares your storage with published AWS S3 figures. [Run validations](docs/run_a_validation.md) also shows which test machine each daily volume needs.
+You do not need an AWS account. The release holds the baselines of AWS S3 and Google Cloud Storage in `baselines/`, and the test compares your storage with them.
 
 ## Documents
 
 Each document has one job. Read them in this order.
 
-| Document                                              | Read it to                                                                    |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------- |
-| [What this tool measures](docs/what_this_measures.md) | Understand the five main questions and the nine checks. You should start here. |
-| [Run validations](docs/run_a_validation.md)           | Run the tool. Every command is covered in detail on this page.                |
-| [Read the report](docs/read_the_report.md)            | Understand the result, and what to do next.                                   |
-| [Measurement policy](docs/measurement_policy.md)      | See the exact rules and numbers. For reviewers.                               |
+| Document | Read it to |
+| --- | --- |
+| [What this tool measures](docs/what_this_measures.md) | Understand the questions, the stages and the checks. Start here. |
+| [The test environment](docs/synthetic_test_environment.md) | Prepare the test machines and the storage. |
+| [Run the synthetic test](docs/run_a_validation.md) | Run the tool. Every command is on this page. |
+| [Read the report](docs/read_the_report.md) | Understand the result, and what to do next. |
+| [Measurement policy](docs/measurement_policy.md) | See the exact rules and numbers. For reviewers. |
 
-The [background notes](docs/background/) explain how the tool was designed, and how to test the tool itself. You do not need them to run it.
+The [background notes](docs/background/) explain how the tool was designed. You do not need them to run it. The folders `baselines/` and `infra/baseline-cloud/` hold the hyperscaler baselines and the code that measured them.
+
+## Versions
+
+This is version 2, the synthetic test. Version 1, the original suite with the tiers 100GB to 10PB, is the tag `v1.0.0`.

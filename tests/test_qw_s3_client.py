@@ -293,14 +293,6 @@ def test_running_out_of_files_is_blamed_on_the_machine(moto_s3, monkeypatch):
         client.get_range(TEST_BUCKET, "any", 0, 99)
 
 
-def test_the_workload_step_asks_for_enough_open_files():
-    """Four search workers can need 620 sockets at once, far above macOS's 256."""
-    from run_validation import load_file_descriptors
-    from src.workload_model import load_config
-
-    assert load_file_descriptors(load_config()) >= 4 * 155 + 256
-
-
 @pytest.mark.parametrize("endpoint,path_style,expected", [
     ("https://s3.example.com", False, "virtual"),
     ("http://host.docker.internal:9000", False, "virtual"),

@@ -8,7 +8,7 @@
 
 use crate::catalogue::Layout;
 use crate::results::File;
-use crate::workload::Engine;
+use crate::engine::Engine;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

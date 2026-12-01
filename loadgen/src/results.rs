@@ -100,11 +100,6 @@ impl Writer {
     }
 }
 
-/// Create both result files. Refuses to overwrite: a run directory is write-once.
-pub fn open(dir: &Path) -> std::io::Result<(Sink, Writer)> {
-    open_with(dir, &[])
-}
-
 /// Create the two result files, and the extra files a mode needs.
 pub fn open_with(dir: &Path, extra: &[File]) -> std::io::Result<(Sink, Writer)> {
     let mut files: Vec<Option<BufWriter<std::fs::File>>> = Vec::new();

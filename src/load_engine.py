@@ -1,22 +1,14 @@
-"""Run the workload with the Rust load engine in `loadgen/`.
+"""Run the Rust load engine in `loadgen/` for the synthetic test.
 
-One Python process runs its code on one core at a time. Each S3 request
-needs about 1 ms of that time, so one process tops out near 900 small reads
-per second, and it slows every request well before that. In one AWS run at
-the 1TB tier, small reads took 71 ms during the workload and 30 ms with
-nothing else running. The test machine, not S3, set the response times.
-
-The Rust engine uses every core, and the same S3 library as BYOC
-(`aws-sdk-s3`). It writes the same `ingest_merge.jsonl` and `query.jsonl`
-rows, so the report reads them unchanged. This module builds its settings,
-starts it, and returns its summary.
+One Python process runs its code on one core at a time. Each S3 request needs about 1 ms of that time, so one
+process tops out near 900 small reads per second, and it slows every request well before that. The test machine, not
+S3, would set the response times. The Rust engine uses every core, and the same S3 library as BYOC (`aws-sdk-s3`).
+This module builds the connection and storage settings, starts the engine, and returns its summary.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import threading
@@ -26,11 +18,6 @@ ROOT = Path(__file__).resolve().parent.parent
 ENGINE_DIR = ROOT / "loadgen"
 BINARY = ENGINE_DIR / "target" / "release" / "byoc-loadgen"
 BUILD_COMMAND = "cargo build --release --manifest-path loadgen/Cargo.toml"
-
-# The Python engine can still send the 100GB workload: about 50 small reads
-# per second. Every larger tier needs the Rust engine.
-PYTHON_ENGINE_TIERS = frozenset({"100GB"})
-SEARCH_WORKERS = 4
 
 
 def find_engine():
@@ -42,43 +29,10 @@ def find_engine():
     return BINARY if BINARY.is_file() and os.access(BINARY, os.X_OK) else None
 
 
-def missing_engine_message(tier):
-    cargo = shutil.which("cargo")
-    install = (
-        "" if cargo else
-        " Install Rust first from https://rustup.rs, then open a new shell."
-    )
-    return (
-        f"The {tier} tier needs the Rust load engine, and it is not built."
-        f"{install} Build it once with `{BUILD_COMMAND}`, then run the same"
-        " command again. One Python process cannot send this workload: it"
-        " would measure the test machine, not the storage."
-    )
 
 
-def choose_engine(requested, tier):
-    """Return ("rust", path) or ("python", None), or raise ValueError."""
-    binary = find_engine()
-    if requested == "rust":
-        if not binary:
-            raise ValueError(missing_engine_message(tier))
-        return "rust", binary
-    if requested == "python":
-        return "python", None
-    if binary:
-        return "rust", binary
-    if tier in PYTHON_ENGINE_TIERS:
-        return "python", None
-    raise ValueError(missing_engine_message(tier))
 
 
-def engine_digest(binary):
-    """Fingerprint of the binary that ran, for the run record."""
-    h = hashlib.sha256()
-    with open(binary, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def connection_settings(cfg, bucket, prefix):
@@ -116,26 +70,6 @@ def storage_settings(cfg, multipart_threshold, part_bytes):
     }
 
 
-def engine_settings(cfg, bucket, prefix, op_mix, constants, profiles, duration_s,
-                    out_dir, merged_cap_bytes, multipart_threshold, part_bytes):
-    """The JSON document the engine reads on standard input."""
-    return {
-        "connection": connection_settings(cfg, bucket, prefix),
-        "storage": storage_settings(cfg, multipart_threshold, part_bytes),
-        "workload": {
-            "duration_s": duration_s,
-            "indexers": op_mix.num_indexer_nodes,
-            "split_bytes": max(1024, int(op_mix.immature_put_size_mb * 1024 * 1024)),
-            "commit_timeout_s": constants["commit_timeout_s"],
-            "merge_factor": constants["merge_factor"],
-            "merged_split_cap_bytes": merged_cap_bytes,
-            "gc_grace_s": constants["gc_grace_period_s"],
-            "query_qps": op_mix.query_qps,
-            "searchers": SEARCH_WORKERS,
-            "query_profiles": profiles,
-        },
-        "out_dir": str(out_dir),
-    }
 
 
 class EngineError(RuntimeError):

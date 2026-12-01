@@ -21,7 +21,7 @@ use crate::profile::Profile;
 use crate::queries::{Mix, Query, QueryGenerator};
 use crate::results::{now_epoch, File};
 use crate::stats::{percentile, OpStats};
-use crate::workload::Engine;
+use crate::engine::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;

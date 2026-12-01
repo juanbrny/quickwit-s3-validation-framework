@@ -11,12 +11,14 @@ gets every check passing, mirroring exactly how a user would pick
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 
 from .qw_s3_client import (
     AUTO_PROBE_ORDER,
     QwS3Client,
     QwS3Config,
     equivalent_flavors,
+    flavor_note,
     flavor_signature,
 )
 
@@ -209,3 +211,99 @@ def probe_flavor(endpoint_url: str, access_key: str, secret_key: str, bucket: st
         "equivalent_flavors": equivalent_flavors(recommended) if recommended else [],
         "attempts": attempts,
     }
+
+
+def render_compat_markdown(compat_result: dict, out_path: Path):
+    """
+    Renders the flavor x check comparison table in the same format shown in
+    the customer-facing deck (Quickwit-S3-Write-Read-Patterns.pptx, slide
+    "A Pass/Fail Table, Not a Guess") -- one column per flavor attempted by
+    probe_flavor(), one row per check, plus the recommended flavor's
+    storage.s3.yaml block. This is the Layer 2 report; see
+    docs/background/02_test_methodology.md for how it gates Layer 3.
+    """
+    attempts = compat_result.get("attempts", {})
+    rec = compat_result.get("recommended_flavor")
+
+    # Union of check names across attempts, in first-seen order, so a flavor
+    # that errored out before running any checks doesn't reorder the table.
+    check_names: list[str] = []
+    for a in attempts.values():
+        for name in a.get("results", {}):
+            if name not in check_names:
+                check_names.append(name)
+
+    flavors = list(attempts.keys())
+    lines = [
+        "# S3 API Compatibility Check",
+        "",
+        "One row per check, one column per flavor attempted. "
+        "See docs/background/01_s3_interaction_analysis.md section 2 for what each check "
+        "corresponds to in the storage settings.",
+        "",
+    ]
+
+    failure = setup_failure(compat_result)
+    if not flavors or failure:
+        lines.append("**No check ran. The tool could not connect to the endpoint.**")
+        if failure:
+            lines += ["", "```", failure["error"], "```"]
+            if failure["hint"]:
+                lines += ["", "Likely cause: " + failure["hint"]]
+        out_path.write_text("\n".join(lines))
+        return
+
+    header = "| Check | " + " | ".join(f"`{f}`" for f in flavors) + " |"
+    sep = "|---|" + "---|" * len(flavors)
+    lines += [header, sep]
+
+    for name in check_names:
+        row = [name]
+        for f in flavors:
+            r = attempts[f].get("results", {}).get(name)
+            if r is None:
+                row.append("\u2014")  # this flavor never got this far (e.g. bucket setup failed)
+            else:
+                row.append("\u2705" if r["passed"] else "\u274c")
+        lines.append("| " + " | ".join(row) + " |")
+
+    twins = {f: a["same_settings_as"] for f, a in attempts.items()
+              if a.get("same_settings_as")}
+    if twins:
+        lines.append("")
+        for f, twin in twins.items():
+            lines.append(f"`{f}` holds the same settings as `{twin}`. "
+                          "The probe runs the checks once and reuses the result.")
+    lines.append("")
+    if rec:
+        lines.append(f"**Recommended flavor: `{rec}`**")
+        same = compat_result.get("equivalent_flavors") or []
+        if same:
+            lines.append("")
+            lines.append(
+                "The same settings also carry these names: "
+                + ", ".join(f"`{f}`" for f in same)
+                + "."
+            )
+        note = flavor_note(rec)
+        if note:
+            lines.append("")
+            lines.append(note)
+        yaml_block = attempts[rec].get("yaml")
+        if yaml_block:
+            lines.append("\n```yaml\n" + yaml_block + "\n```")
+        lines.append(
+            "\nThis is a pass/fail gate, not a performance result. Passing it means it's "
+            "worth running the throughput-tier load tests (Layer 3) -- not that the "
+            "endpoint passes at any particular ingestion tier. See "
+            "docs/background/02_test_methodology.md."
+        )
+    else:
+        lines.append(
+            "**No working flavor/config combination found.** None of the "
+            "flavors get every check passing against this endpoint -- see the "
+            "per-flavor detail in the accompanying `compat_*.json` for which checks failed "
+            "and why, since that's the starting point for a custom `storage.s3.*` override."
+        )
+
+    out_path.write_text("\n".join(lines))

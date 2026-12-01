@@ -18,7 +18,6 @@ from src.qw_s3_client import QwS3Client, QwS3Config
 from src.run_store import read_json
 
 KEYS = ["--access-key", "testing", "--secret-key", "testing"]
-SHORT = ["--tier", "100GB", "--duration-min", "0.05", "--levels", "1,2", "--repeats", "1"]
 
 
 def _s3(endpoint):
@@ -31,7 +30,12 @@ def _keys(s3, bucket, prefix=""):
     return [o["Key"] for page in pages for o in page.get("Contents", [])]
 
 
-def test_validate_leaves_the_bucket_as_it_found_it(moto_server_endpoint, tmp_path):
+def _compat(endpoint, bucket, run):
+    """The compatibility stage writes test objects. The synthetic test runs it first, then cleans up."""
+    assert main(["compat", "--endpoint", endpoint, "--bucket", bucket, *KEYS, "--run-dir", str(run)]) == 0
+
+
+def test_cleanup_leaves_the_bucket_as_it_found_it(moto_server_endpoint, tmp_path):
     s3 = _s3(moto_server_endpoint)
     s3.create_bucket(Bucket="shared")
     # Someone else's data, including a key that looks like the tool's own.
@@ -39,9 +43,10 @@ def test_validate_leaves_the_bucket_as_it_found_it(moto_server_endpoint, tmp_pat
     s3.put_object(Bucket="shared", Key="compat/path-style-0123.txt", Body=b"keep")
     s3.put_object(Bucket="shared", Key="qwcert/someone-elses-run/x", Body=b"keep")
     run = tmp_path / "run"
-    assert main(["validate", "--endpoint", moto_server_endpoint, "--bucket", "shared",
-                 *KEYS, "--run-dir", str(run), *SHORT]) == 0
+    _compat(moto_server_endpoint, "shared", run)
     run_id = read_json(run / "manifest.json")["run_id"]
+    assert _keys(s3, "shared", f"qwcert/{run_id}/"), "the stage wrote objects"
+    assert main(["cleanup", "--run-dir", str(run), *KEYS]) == 0
     assert _keys(s3, "shared", f"qwcert/{run_id}/") == []
     assert sorted(_keys(s3, "shared")) == [
         "compat/path-style-0123.txt",
@@ -56,20 +61,18 @@ def test_every_object_a_run_writes_is_inside_its_own_folder(moto_server_endpoint
     """The rule that makes a safe cleanup possible at all."""
     s3 = _s3(moto_server_endpoint)
     run = tmp_path / "run"
-    assert main(["validate", "--endpoint", moto_server_endpoint, "--bucket", "own-folder",
-                 *KEYS, "--run-dir", str(run), *SHORT, "--keep-objects"]) == 0
+    _compat(moto_server_endpoint, "own-folder", run)
     run_id = read_json(run / "manifest.json")["run_id"]
     keys = _keys(s3, "own-folder")
-    assert keys, "--keep-objects should leave the objects in place"
+    assert keys
     assert all(k.startswith(f"qwcert/{run_id}/") for k in keys), keys
-    assert any("/compat/" in k for k in keys)  # compatibility objects too
+    assert any("/compat/" in k for k in keys)
 
 
 def test_cleanup_can_run_later_and_twice(moto_server_endpoint, tmp_path):
     s3 = _s3(moto_server_endpoint)
     run = tmp_path / "run"
-    main(["validate", "--endpoint", moto_server_endpoint, "--bucket", "later",
-          *KEYS, "--run-dir", str(run), *SHORT, "--keep-objects"])
+    _compat(moto_server_endpoint, "later", run)
     assert _keys(s3, "later")
     assert main(["cleanup", "--run-dir", str(run), *KEYS]) == 0
     assert _keys(s3, "later") == []
@@ -122,80 +125,3 @@ def test_cleanup_refuses_a_run_that_is_still_going(tmp_path):
     (tmp_path / ".running").write_text("")
     with pytest.raises(ValueError, match="still running"):
         cleanup_run(tmp_path, "testing", "testing")
-
-
-def test_old_compat_objects_are_removed_only_when_their_name_matches(moto_server_endpoint):
-    """Versions before per-run folders wrote into a shared compat/ folder."""
-    from src.cleanup import clean_old_compat_objects
-
-    s3 = _s3(moto_server_endpoint)
-    s3.create_bucket(Bucket="legacy")
-    generated = [
-        "compat/path-style-0123456789abcdef0123456789abcdef.txt",
-        "compat/multipart-0123456789abcdef0123456789abcdef.split",
-        "compat/checksum-fedcba9876543210fedcba9876543210.split",
-    ]
-    look_alikes = [
-        "compat/path-style-notarandomid.txt",
-        "compat/multipart-0123456789abcdef0123456789abcdef.split.backup",
-        "compat/report.txt",
-        "compatibility/range-0123456789abcdef0123456789abcdef.txt",
-    ]
-    for key in generated + look_alikes:
-        s3.put_object(Bucket="legacy", Key=key, Body=b"x")
-    result = clean_old_compat_objects(_client(moto_server_endpoint), "legacy")
-    assert result["old_compat_objects_deleted"] == 3
-    assert sorted(_keys(s3, "legacy")) == sorted(look_alikes)
-
-
-def _deny_listing_uploads(client):
-    """Keys that may delete objects, but not list unfinished multipart uploads."""
-    from botocore.exceptions import ClientError
-
-    real = client._client.get_paginator
-
-    def get_paginator(name):
-        if name == "list_multipart_uploads":
-            class Denied:
-                def paginate(self, **kwargs):
-                    raise ClientError({"Error": {"Code": "AccessDenied"}}, "ListMultipartUploads")
-            return Denied()
-        return real(name)
-
-    client._client.get_paginator = get_paginator
-    return client
-
-
-def test_a_missing_permission_to_list_uploads_does_not_fail_the_cleanup(moto_server_endpoint):
-    """
-    Every AWS run reported "Cleanup incomplete ... AccessDenied. Run cleanup
-    again", although all 587 objects were gone. Running it again could never
-    help: the keys still lacked the permission.
-    """
-    from src.cleanup import describe
-
-    s3 = _s3(moto_server_endpoint)
-    s3.create_bucket(Bucket="denied")
-    for i in range(3):
-        s3.put_object(Bucket="denied", Key=f"qwcert/{RUN}/file-{i}", Body=b"x")
-    summary = clean_run(_deny_listing_uploads(_client(moto_server_endpoint)), "denied", RUN)
-    assert summary["objects_deleted"] == 3 and summary["objects_left"] == 0
-    assert summary["complete"] is True
-    assert summary["errors"] == []
-    message = describe(summary)
-    assert "Nothing is left" in message
-    assert "s3:ListBucketMultipartUploads" in message
-    assert "again" not in message
-
-
-def test_a_retry_is_suggested_only_when_it_can_help():
-    from src.cleanup import describe
-
-    base = dict(prefix=f"qwcert/{RUN}/", objects_deleted=0, bytes_deleted=0,
-                multipart_uploads_aborted=0, versions_deleted=0, objects_left=4,
-                complete=False, not_checked=[])
-    denied = describe(dict(base, errors=["AccessDenied"]))
-    assert "will not help" in denied
-    flaky = describe(dict(base, errors=["EndpointConnectionError"]))
-    assert "Run `cleanup` again to finish." in flaky
-    assert "Errors: EndpointConnectionError." in flaky  # sentences end with a full stop

@@ -24,10 +24,8 @@ import json
 import time
 import threading
 import uuid
-from dataclasses import asdict
 from pathlib import Path
 
-from .ingest_merge_sim import ResultRow, ResultSink
 from .qw_s3_client import QwS3Client
 
 

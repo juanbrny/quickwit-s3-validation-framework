@@ -59,10 +59,22 @@ import aioboto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .qw_s3_client import QwS3Client, QwS3Config, boto_config, connection_failure
-from .report import _percentile
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return None
+    if not 0 <= pct <= 100 or any(not math.isfinite(v) or v < 0 for v in values):
+        raise ValueError("Percentiles require finite, non-negative measurements and a percentile in [0, 100].")
+    s = sorted(values)
+    k = (len(s) - 1) * (pct / 100.0)
+    f, c = int(k), min(int(k) + 1, len(s) - 1)
+    if f == c:
+        return s[f]
+    return s[f] + (k - f) * (s[c] - s[f])
 
 DEFAULT_CONCURRENCY_LEVELS = [1, 8, 16, 32, 64, 128, 256, 512, 1024]
-RANGE_SIZE_BYTES = 8 * 1024  # matches query_sim's term/field lookup size
+RANGE_SIZE_BYTES = 8 * 1024  # the size of a term or field lookup read of a BYOC search
 DEFAULT_SPLIT_SIZE_MB = 8.0  # small mature split, per docs/03
 DEFAULT_LEVEL_REPEATS = 3  # see module docstring, "NOISE AND REPEATS"
 
@@ -245,8 +257,8 @@ def run_fanout_sweep(cfg: QwS3Config, bucket: str, key: str, obj_size: int,
     First warms up the connection pool by firing an untimed batch at the
     top concurrency level (see _warm_up_connections), then for each
     concurrency level K fires K concurrent range-GETs at random offsets
-    within the object (mirroring the term/field lookup shape used in
-    query_sim.py) `repeats` times, keeping the median trial (see "NOISE AND
+    within the object (mirroring the term/field lookup shape of a BYOC search)
+    `repeats` times, keeping the median trial (see "NOISE AND
     REPEATS" in the module docstring), and records wall-clock time for the
     whole batch plus each individual request's latency. See the module
     docstring for why this runs on asyncio rather than a thread pool.

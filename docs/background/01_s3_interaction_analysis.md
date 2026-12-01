@@ -95,7 +95,7 @@ This has a direct, testable consequence for storage backend validation. A backen
 
 A backend can have excellent single-request latency, but still serialize "concurrent" connections silently. This can happen through a proxy that queues requests, a connection pool that is too small, or a throttling policy applied per connection instead of per account. Such a backend still produces query latency that scales with GET count, which fails the property this architecture depends on. A naive single-request latency benchmark would never catch this failure.
 
-See `concurrency_fanout.py` and the "Layer 2.5" section of `docs/background/02_test_methodology.md` for how this suite tests for that directly. See the `query_wall_clock` metric in `query_sim.py` for how the suite monitors the same property under realistic mixed traffic.
+See `concurrency_fanout.py` for how this suite tests for that directly, and the search steps of the synthetic test for how it checks the same property under realistic mixed load.
 
 ## 6. Metastore consistency (file-backed-on-S3 mode only)
 

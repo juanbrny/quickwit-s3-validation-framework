@@ -16,7 +16,7 @@
 use crate::catalogue::{sample_window, Catalogue, Layout};
 use crate::profile::Profile;
 use crate::results::{now_epoch, File, Row};
-use crate::workload::Engine;
+use crate::engine::Engine;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde_json::json;

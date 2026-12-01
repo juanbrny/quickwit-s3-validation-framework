@@ -39,10 +39,9 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY run_validation.py run_certification.py ./
+COPY run_validation.py ./
 COPY src ./src
 COPY config ./config
-COPY examples ./examples
 # The engine sources stay in the image: every run records their checksum.
 COPY loadgen/Cargo.toml loadgen/Cargo.lock ./loadgen/
 COPY loadgen/src ./loadgen/src

@@ -1,0 +1,25 @@
+# Limits that the checks before the synthetic test read: the two concurrency sweeps and the machine check.
+# The pass limits of the synthetic test itself are in src/synthetic_pass.py and docs/measurement_policy.md.
+
+pass_fail_bands:
+  # The sweep check: a backend that serves concurrent requests one at a time shows a speedup near 1 at every
+  # level. Both AWS S3 and the vendors measured so far stay far above 2, so this cleanly separates serialization
+  # from ordinary queueing. See concurrency_fanout.py's FanoutLevelResult.speedup.
+  fanout_serialization_min_speedup: 2.0
+  put_fanout_serialization_min_speedup: 2.0
+  # Information only, never a check. Median request latency over batch wall clock. It falls as concurrency rises
+  # for every backend, because wall clock tracks the slowest request in the batch while this ratio uses the median.
+  # AWS S3 scored 0.09 here at concurrency 256 with zero errors, so it must never decide.
+  fanout_efficiency_min: 0.4
+  fanout_concurrency_levels: [1, 8, 16, 32, 64, 128, 256, 512, 1024]
+  put_fanout_efficiency_min: 0.4
+  put_fanout_concurrency_levels: [1, 8, 16, 32, 64, 128]
+
+# The smallest test client machine for each tier of the synthetic test: docs/synthetic_test_environment.md.
+test_machine:
+  # A same-region EC2 instance is about 1 ms from AWS S3. At 10 ms, the network alone can use up to half of the
+  # margin of a small read, and a new HTTPS connection waits for the network two or three times.
+  max_round_trip_ms: 10
+  tiers:
+    10TB: {cores: 16, memory_gb: 32, disk_gb: 100}
+    100TB: {cores: 16, memory_gb: 32, disk_gb: 100}

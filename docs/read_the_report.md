@@ -1,171 +1,71 @@
 # Read the report
 
-Open `report.html` in a browser. This page explains it from top to bottom.
+The test writes `synthetic-report.html` in the run directory. It also writes the same report as Markdown and JSON. The HTML page works offline. This page explains each section, from the top.
 
-To see a report without running anything, see the last section of [Run a validation](run_a_validation.md#see-a-report-without-running-anything).
+This is a synthetic test of the storage that Datadog BYOC Logs (BYOC) would use, not a formal certification.
 
-The report also comes as `report.md` and `report.json`. They hold the same results. Use the JSON file in automated pipelines.
+## The result
 
-## 1. The result
+The top of the report shows one result for each tier:
 
-The top of the report shows one result. This is a synthetic test of the storage that Datadog BYOC Logs (BYOC) would use, not a formal certification.
+- **FIT:** every deciding check passes.
+- **NO FIT:** a measured check fails, or a projected check that decides does not fit. The report names the check, and the number of nodes needed if it is a projection.
+- **NOT VERIFIED:** the measured checks pass, but a deciding check lacks evidence. For example, you gave no baseline.
 
-| Result | Meaning |
-|---|---|
-| PASS | All nine deciding checks passed. |
-| FAIL | At least one deciding check failed. |
-| INCONCLUSIVE | Nothing failed, but at least one deciding check was not measured, or not measured enough. |
+A tier with the result NOT VERIFIED is not a failure. It says what the report needs: a baseline, a declared value, or a node probe.
 
-The line under the result says whether BYOC can use its default storage settings, or needs the settings the report prints.
+## The checks
 
-## 2. What this report can conclude
+The table lists each check with its label and its detail. The label says how the value was found:
 
-A box under the result lists what the report cannot tell you. For example:
+- **Measured:** the test measured it. The stage is in brackets.
+- **Projected:** the report calculated it from a measurement and from the values that the vendor declared.
+- **Not verified:** the evidence is missing.
 
-- that the test machine stopped for a while, for example because it went to sleep — the report then leaves that time out, so the storage is not blamed for it;
-- that the test machine was near its limit, because searches started late or most cores were busy — the response times may then describe the machine, not the storage;
-- that the test machine was far from the storage — every response time then includes network time that the AWS figures do not, and the box says whether the distance can explain a failed response time;
-- that the test machine was smaller than recommended for the tier;
-- that only some of the steps ran;
-- that response times were compared with published AWS figures, not with your own AWS run;
-- that the certificate was not checked.
+A check that shows **information only** never changes the result. The burst bandwidth check is one. It depends on the network bandwidth and on the number of servers, and one 10 GbE client cannot send a burst, so the report projects it.
 
-Read this box before you trust any number below it.
+## Flags
 
-## 3. What needs attention
+A flag always shows, and it never changes the result. It tells you how to read it:
 
-A short list of the checks that did not pass, with failures first. Each item links to its row further down.
+- **Cache-assisted:** the declared cache can hold a large part of the data set. Reads may come from the cache more often than in production.
+- **Short-stroke:** hard disks with a data set below 10% of the raw capacity. The request-rate result is optimistic.
+- **Client-limited:** the test machine, not the store, was the limit in the steps it names. They are not storage results.
+- **Backend-risk:** the drives give less read speed than the read demand.
+- **Burst-risk:** the burst does not fit, even at the top of the node limit range. It is information only.
 
-## 4. The five areas tested
+## Comparison with the baselines
 
-Six boxes. Five are the areas from [What this tool measures](what_this_measures.md). The sixth says whether the run itself can be trusted.
+Two charts, one for small reads and one for large reads. Each row is one step. The purple bar is the store. The dark grey bar is AWS S3, and the light grey bar is Google Cloud Storage. Every bar is a share of the worst baseline at that step, so all steps use one axis. The dashed line is the limit, 110%. A bar that passes it is red and breaks the pass limit. The numbers at the right are the p99 in milliseconds. A table with the same values is under the charts.
 
-Each box shows the worst result among its checks. If a box says PASS, every check under it passed.
+## Projection
 
-## 5. All checks
+The projection shows the node limit that the report used, where it came from, and the backend estimate. It lists its assumptions: nodes scale linearly, the load balancer spreads the load evenly, and the drive values are conservative averages. The note under it explains why the burst check is information only.
 
-One table for each area. Each row is one check:
+If the node limit says "a lower limit", the node probe reached the limit of the client and not of the node. The node limit is then a range.
 
-| Column | Meaning |
-|---|---|
-| Check | The name of the check. |
-| What we measured | The number we got. |
-| Rule | What the number had to be. |
-| Headroom | The number divided by its limit. See below. |
-| Result | PASS, FAIL, NOT RUN or INCONCLUSIVE. |
+## Steps
 
-Click **What this means** on any row. It explains the check, says what to do if it failed, and names where the number came from:
+One row for each step: the stage, the result, the p99 of small and large reads, the keep-up, and the CPU of the client. A step that broke a limit shows the reason. A step marked client-limited is not a storage result.
 
-```text
-From command load, evidence consistency.jsonl, setting consistency_probe_min_success_pct.
-```
+## Earlier attempts of repeated stages
 
-That line tells you which step measured it, which file holds the raw data, and which line in `config/tiers.yaml` set the limit.
+If you repeated a stage with `--replace-from`, the report uses the new steps. It keeps the old steps here, graded the same way, so nothing is hidden.
 
-A row marked **(information only)** is shown, but never changes the result.
+## Pre-flight and probes
 
-### The four results
+The network card, the path ceiling (a lower limit), the cold probe and the latency during searcher bursts. They are information only.
 
-| Result | Meaning |
-|---|---|
-| PASS | We measured enough, and the number met the rule. |
-| FAIL | We measured it, and the number broke the rule. |
-| NOT RUN | We could not measure it. That step did not run. |
-| INCONCLUSIVE | We measured something, but not enough to decide. |
+## Baselines
 
-Missing evidence never counts as a pass.
-
-### Headroom
-
-Headroom is one number per check. It is the measurement divided by its limit.
-
-- `0.68×` means the measurement used 68% of what it was allowed.
-- `1.00×` means it is exactly on the limit.
-- `1.12×` means it is 12% over the limit. The check fails.
-
-**Above 1.00× always means a problem.** This holds even for rules like "at least 95% of target". There the tool turns the ratio around, so a bigger number still means worse.
-
-## 6. Performance
-
-### The operations table
-
-Three deciding checks cover every operation: response time, failed requests, and slowed-down requests. Each one fails if any single operation fails. This table shows every operation on its own row, so you can find which one:
-
-| Operation | Samples | Median payload | p99 ms | Limit ms | Headroom | Latency | Errors | Throttling |
-|---|---|---|---|---|---|---|---|---|
-| Split upload | 120 | 6.752 MiB | 66.83 | 320.05 | 0.21× | PASS | PASS | PASS |
-| Simulated query completion | 1800 | 0.000 MiB | 462.00 | 425.00 | 1.09× | FAIL | PASS | PASS |
-
-Read across the three result columns to find the failing operation. Then read its headroom to see how far off it is.
-
-`p99` is the response time that 99 out of 100 requests are faster than.
-
-**Median payload** is there because the limit depends on it. A small read is judged on how fast the first byte arrives. A large read is judged on transfer speed.
-
-What the operation names mean in BYOC:
-
-| Operation | What BYOC uses it for |
-|---|---|
-| Split upload | The indexer saves new data. |
-| Merge object read | The merger reads whole files to combine them. |
-| Split footer read, Term / field read, Document read | A search reads small parts of files. |
-| Simulated query completion | One whole search, with all its reads together. |
-| Bulk deletion | Old files are removed. |
-
-### Where the AWS numbers come from
-
-The run details name a **latency reference**. It is one of two things:
-
-- **A reference profile.** AWS S3 figures that ship with the tool, measured with this tool from an EC2 (Amazon Elastic Compute Cloud) instance in the same region as the bucket. You need no AWS account. This is the default.
-- **A measured AWS run.** You ran the same test against AWS S3 yourself. This is stronger evidence, because it used your machine and your network.
-
-The profile's machine was about 1 ms from AWS S3. If your machine is far from your storage, your times include that distance, and the AWS figures do not. The report measures the distance before the run, and shows it as "Network distance to the storage".
-
-### Over time
-
-Two charts show writes and searches for each minute, against the target. A straight line under the target means the storage is too slow overall. A sudden dip means it stalled.
-
-### Concurrency
-
-Two charts show **speedup** against the number of requests sent at once. Speedup says how much faster a group finished than one-by-one handling would.
-
-- Speedup near 1: the storage handled the requests one after another.
-- Speedup that grows with the group size: it handled them together.
-
-The rule is a speedup of at least 2 at every level, with no failed requests.
-
-Requests per second also appears. Where it stops growing, something is full. That can be your own machine, not the storage. A laptop on the internet fills up long before a data center does.
-
-## 7. Compatibility and the settings to use
-
-A table shows each known set of settings against each of the five compatibility checks. The tool stops at the first set that passes everything. Later sets show NOT RUN. That is normal.
-
-**BYOC defaults (no flavor setting)** means BYOC's own settings worked, and you need no special configuration. That is the best result.
-
-The report grades the settings the run actually used. If you chose settings with `--flavor`, the report grades those, and also names the mildest settings that would work.
-
-If the top of the report says **This run used plain HTTP**, the compatibility result may not hold over HTTPS. Uploads send their checksum differently over the two. Test again over HTTPS if production uses HTTPS.
-
-Below the table are the exact `storage.s3` settings to copy into the BYOC storage configuration. If the settings carry a name BYOC does not know, the report says so. Then copy the settings, not the name.
-
-Some storage systems need the same settings. The report lists every name that shares them, so you see your own product named.
-
-## 8. Consistency
-
-Three checks: after a write, after a list, and after a delete, we look again straight away. BYOC assumes the change is already visible.
-
-## 9. Evidence and scope
-
-The last section starts with **Tested at a later stage**: what this tool cannot test, because it needs the real BYOC modules. Those items are tested later, in the BYOC performance tests, and never change this result. The section then explains how to read some of the numbers, links the raw measurement files, and shows every setting that was in force for the run.
+The baseline files that the report used: provider, region, run ID and date.
 
 ## What to do next
 
-| You see | Do this |
+| Result | What to do |
 |---|---|
-| FAIL in "Is the storage as fast as AWS S3?" | Open the operations table. Find the operation over its limit. Check its sample count. |
-| FAIL in "Can the storage keep up?" | Look at the charts for a dip or a stall. Check that your own machine was not the limit. |
-| INCONCLUSIVE response times | Too few samples to decide, or no AWS reference. The row says which. Run longer, or check the latency reference. |
-| FAIL in concurrency | Compare speedup with requests per second. If requests per second stopped growing early, test from a machine closer to the storage. |
-| FAIL in compatibility | Open `compat.md` in the run directory. It names the failing check under each set of settings. |
-| "The test machine is N ms from the storage" | Run again from a machine in the same data center or region as the storage. If the box says the distance can explain the failure, the storage may still be fast enough. |
-| "Only 1 of the 4 stages ran" | The other areas read NOT RUN. Run the missing steps, or use `validate`. |
+| FIT | Keep the report. For a deployment at full scale, the BYOC performance tests confirm what the projection cannot. |
+| NO FIT, a measured check | Read the reason and the step table. Fix the cause, then repeat only that stage. See [Repeat only some stages](run_a_validation.md#repeat-only-some-stages). |
+| NO FIT, a projected check | The store needs more nodes or more network bandwidth for that tier. The report names the number. |
+| NOT VERIFIED | Add what the report names, then build the report again with `synthetic-report`. |
+| Slow steps after a large delete | The store may still run background cleanup. Wait a few hours and repeat. |

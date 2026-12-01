@@ -10,6 +10,9 @@ run only when the engine is built, with
 """
 import collections
 import json
+import stat
+import sys
+import threading
 
 import boto3
 import pytest
@@ -285,23 +288,42 @@ def test_an_ingestion_run_needs_a_duration(profile, moto_server_endpoint, tmp_pa
         _run("ingest", profile, moto_server_endpoint, "ingest-nodur", tmp_path, {}, _tiny(profile))
 
 
-@built
-def test_the_original_workload_still_runs_without_a_mode(moto_server_endpoint, tmp_path):
-    """The mode switch in main must not change the original engine input."""
-    from src.workload_model import compute_op_mix, load_config
-    config = load_config()
-    s3 = _s3(moto_server_endpoint, "legacy-bucket")
-    settings = load_engine.engine_settings(
-        _cfg(moto_server_endpoint), "legacy-bucket", f"{PREFIX}/100GB", compute_op_mix("100GB", config),
-        {**config["model_constants"], "commit_timeout_s": 1, "gc_grace_period_s": 1},
-        config["query_profiles"], 3, tmp_path, 160 * 1024**2, 128 * 1024**2, 5 * 1024**3,
-    )
-    assert "mode" not in settings
-    summary = load_engine.run_engine(load_engine.find_engine(), settings, __import__("threading").Event())
-    assert summary["engine"] == "rust" and summary["rows_written"] > 0
-    assert (tmp_path / "ingest_merge.jsonl").stat().st_size > 0
-    assert not (tmp_path / "build.jsonl").exists(), "the original workload writes no build file"
-    assert all(k.startswith(f"{PREFIX}/100GB/") for k in _keys(s3, "legacy-bucket"))
+def _fake_engine(tmp_path, body):
+    script = tmp_path / "fake-engine"
+    script.write_text(f"#!{sys.executable}\n{body}")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+def test_credentials_reach_the_engine_on_standard_input_only(tmp_path):
+    """The command line is visible to every user of the machine."""
+    seen = tmp_path / "seen.json"
+    script = _fake_engine(tmp_path, f"""
+import json, sys
+settings = json.load(sys.stdin)
+json.dump({{"argv": sys.argv, "secret": settings["connection"]["secret_key"]}},
+          open({str(seen)!r}, "w"))
+print(json.dumps({{"event": "started", "epoch": 1.0}}))
+print(json.dumps({{"event": "finished", "measurement_duration_s": 1.0}}))
+""")
+    started = []
+    settings = {"mode": "plan", "connection": {"secret_key": "SECRET"}}
+    summary = load_engine.run_engine(script, settings, threading.Event(), started.append)
+    assert summary["measurement_duration_s"] == 1.0
+    assert started == [{"event": "started", "epoch": 1.0}]
+    record = json.loads(seen.read_text())
+    assert record["secret"] == "SECRET"
+    assert not any("SECRET" in arg for arg in record["argv"])
+
+
+def test_an_engine_error_stops_the_run_with_its_message(tmp_path):
+    script = _fake_engine(tmp_path, """
+import json
+print(json.dumps({"event": "error", "message": "cannot read the CA bundle /x"}))
+raise SystemExit(2)
+""")
+    with pytest.raises(load_engine.EngineError, match="cannot read the CA bundle"):
+        load_engine.run_engine(script, {"mode": "plan", "connection": {"secret_key": "SECRET"}}, threading.Event())
 
 
 # ---- the node probe (stage S5) --------------------------------------------------

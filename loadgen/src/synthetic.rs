@@ -21,7 +21,7 @@ use crate::profile::Profile;
 use crate::queries::{measure_mix, Mix, MixStats, QueryGenerator};
 use crate::scheduler::{self, StepSpec};
 use crate::results::{self, now_epoch};
-use crate::workload::Engine;
+use crate::engine::Engine;
 use crate::{dataset, ingestion, s3};
 use bytes::Bytes;
 use serde::Deserialize;

@@ -192,29 +192,3 @@ def describe(summary: dict) -> str:
             " not help. Grant the permission, then run `cleanup` again."
         )
     return text + " Run `cleanup` again to finish."
-
-
-# Before every object lived in its run's folder, the compatibility checks
-# wrote into a shared `compat/` folder. These names are exactly what they
-# generated: a fixed word, a 32-character random id, and a fixed ending. A
-# person or another program is very unlikely to produce such a name, so only
-# keys that match it completely are removed, and only when asked.
-OLD_COMPAT_KEY = re.compile(
-    r"compat/(path-style|multipart|mod|range|checksum)-[0-9a-f]{32}\.(txt|split)"
-)
-
-
-def clean_old_compat_objects(client: QwS3Client, bucket: str) -> dict:
-    """Remove compatibility objects left by versions before per-run folders."""
-    keys = [
-        item["Key"]
-        for item in _listed(client, bucket, "compat/")
-        if OLD_COMPAT_KEY.fullmatch(item["Key"])
-    ]
-    deleted, errors = 0, []
-    for i in range(0, len(keys), BATCH):
-        result = client.delete_batch(bucket, keys[i : i + BATCH])
-        failed = result.get("errors") or ([result["error"]] if result.get("error") else [])
-        deleted += len(keys[i : i + BATCH]) - len(failed)
-        errors.extend(str(e)[:200] for e in failed)
-    return {"bucket": bucket, "old_compat_objects_deleted": deleted, "errors": errors}

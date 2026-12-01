@@ -7,9 +7,8 @@ BYOC is built on Quickwit, its open-source upstream project. Quickwit publishes 
 | Note | It explains |
 |---|---|
 | [How BYOC uses S3](01_s3_interaction_analysis.md) | Which S3 operations BYOC sends, and when. Every simulated request comes from here. |
-| [Test design](02_test_methodology.md) | Why the tests run in layers, and why each layer runs only after the one before it passes. |
-| [Daily volume sizing](03_throughput_tier_sizing.md) | How a daily log volume turns into S3 requests per second. |
 | [Synthetic test demand](04_synthetic_search_profile.md) | The demand profile of the synthetic test, the data sets, and the request and ingestion generators. |
+| [Synthetic test architecture](05_synthetic_test_architecture.md) | The design of the synthetic test: its objective, fixed boundaries, stages, pass limits and projection. |
 
 The documents for using the tool are one level up. Start with [What this tool measures](../what_this_measures.md).
 

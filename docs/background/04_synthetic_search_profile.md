@@ -75,8 +75,8 @@ After each step, the engine prints the step statistics and waits for one line on
 - **The soak tier** is the highest tier whose base rate passed S3. A soak at a tier also covers every lower tier.
 - **Two clients** follow the roles of the architecture. The second client runs S0, its half of S1, and its part of the soak. Both start the soak at the same Unix time.
 - **At 100 TB/day**, the writes need 1,310 MB/s and one client sends 1,060. The engine scales the writes to what the client sends, and the report projects the rest.
-- **S4 and S5 steps are bursts.** Each step lasts 60 seconds, not 10 minutes. In BYOC run 5, searcher bursts lasted 4 seconds at the median and 44 seconds at the longest. A 10-minute step at 795 MB/s never happens in production. The first clean Scality run used 10-minute steps and failed S4. The burst steps have their own names (`s4-burst-265`), so a baseline measured with the old steps gives no limit for them until it is measured again.
-- **The burst check is information only.** It needs the network of every searcher at once, so its limit is the network bandwidth and the number of servers. One 10 GbE client cannot send a burst, so the report projects it. A projection that depends on declared values never decides the result. If the node probe only reached the limit of the client, the node limit is a range, and the check is NOT VERIFIED unless the top of the range is also too low. Addendum A of the architecture describes the ideal clients and store.
+- **S4 and S5 steps are bursts.** Each step lasts 60 seconds, not 10 minutes, as the first version of the test had it. In BYOC run 5, searcher bursts lasted 4 seconds at the median and 44 seconds at the longest. A 10-minute step at 795 MB/s never happens in production. The first clean Scality run used 10-minute steps and failed S4. The burst steps have their own names (`s4-burst-265`), so a baseline measured with the old steps gives no limit for them until it is measured again.
+- **The burst check is information only.** It needs the network of every searcher at once, so its limit is the network bandwidth and the number of servers. One 10 GbE client cannot send a burst, so the report projects it. A projection that depends on declared values never decides the result. If the node probe only reached the limit of the client, the node limit is a range, and the check is NOT VERIFIED unless the top of the range is also too low. [The test environment](../synthetic_test_environment.md) describes the ideal clients and store.
 - **The node probe** sends every connection to one node address and keeps the host name, so the certificate and the signature stay valid. With several addresses, it takes them in turn.
 
 ## The pass limits
@@ -97,7 +97,7 @@ The runner grades each step with the baselines it has, to decide whether to cont
 
 The node limit is the lower of the throughput of one node (stage S5) and 85% of its line rate. The nodes needed are the demand divided by the node limit, rounded up, plus one node for a node failure. The read demand is the search burst plus the merge reads. The report prints its assumptions with every projection.
 
-Each tier gets one result: FIT, NO FIT or NOT VERIFIED. The report also shows four flags: cache-assisted, short-stroke, client-limited and backend-risk. Flags never change the result. The code is in `src/synthetic_report.py`.
+Each tier gets one result: FIT, NO FIT or NOT VERIFIED. The report also shows five flags: cache-assisted, short-stroke, client-limited, backend-risk and burst-risk. Flags never change the result. The code is in `src/synthetic_report.py`.
 
 ## The baselines
 

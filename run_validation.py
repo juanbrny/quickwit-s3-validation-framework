@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
-"""Validate an S3-compatible storage system for Datadog BYOC Logs, then report.
+"""Test an S3-compatible storage system for Datadog BYOC Logs with the synthetic test.
 
 The short path is one command:
 
-    python run_validation.py validate --tier 1TB --duration-min 30
+    python run_validation.py synthetic --max-tier 10TB --run-dir reports/synthetic
 
-`validate` runs every stage in order, uses the flavor the compatibility probe
-recommends, and writes the report. Add --with-aws-baseline to measure AWS S3
-from the same machine, which is what makes the latency comparison valid.
-
-Run the stages one by one when you need to control each step. Each stage writes
-into one --run-dir and can run once. Repeat an experiment in a new directory.
-See docs/run_a_validation.md.
+`synthetic` checks the machine, runs the compatibility and concurrency checks, then the stages S0 to S7,
+writes the report and cleans up. The commands check-machine, compat, read-concurrency and write-concurrency
+run one check on its own. See docs/run_a_validation.md.
 """
 
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import math
 import os
 import sys
@@ -26,7 +21,12 @@ import time
 from pathlib import Path
 
 from src.run_store import RunSession, default_run_dir, public_config, write_json
-from src.workload_model import compute_op_mix, load_config
+from src.limits import load_config
+
+
+# A stalled store can hold 100,000 requests in flight, and the store does not use HTTP/2, so each request holds
+# one connection. The engine raises its own limit to the hard limit of the machine.
+SYNTHETIC_OPEN_FILES = 150_000
 
 
 def cmd_machine(args, run):
@@ -34,9 +34,7 @@ def cmd_machine(args, run):
     from src.machine_check import measure, problems, summary_lines
 
     config = run.config
-    op_mix = compute_op_mix(args.tier, config)
-    needed = max(load_file_descriptors(config), engine_file_descriptors(config, op_mix))
-    facts = measure(args.endpoint, run.path, needed)
+    facts = measure(args.endpoint, run.path, SYNTHETIC_OPEN_FILES)
     run.record["machine"] = facts
     run.save()
     for line in summary_lines(facts, config, args.tier):
@@ -61,9 +59,8 @@ def cmd_machine(args, run):
 
 
 def cmd_compat(args, run):
-    from src.compat_checks import probe_flavor, CHECKS
+    from src.compat_checks import CHECKS, probe_flavor, render_compat_markdown
     from src.qw_s3_client import flavor_note
-    from src.report import render_compat_markdown
 
     result = probe_flavor(
         args.endpoint,
@@ -196,230 +193,14 @@ def redact(failure, args):
     return {**failure, "message": message[:2000]}
 
 
-def load_file_descriptors(config, search_workers=4):
-    """Open files the workload can need at its busiest moment.
-
-    Each search sends up to its largest fan-out at once, and every read holds
-    a socket. macOS gives a program 256 open files by default, and four search
-    workers can need 620 sockets for searches alone. A 30-minute run against
-    StorageGRID stopped at 18 minutes when connections crossed that limit.
-    The headroom covers uploads, merges, the visibility checks and log files.
-    """
-    largest = max(
-        5 * (p["num_search_fields"] * p["num_terms"] * 3 + p["fieldnorm_fields"] + 1)
-        + p.get("docs_returned", 0)
-        for p in config["query_profiles"]
-    )
-    return 2 * search_workers * largest + 256
 
 
-def engine_file_descriptors(config, op_mix, seconds=2.0):
-    """Open files the load engine can need at the larger tiers.
-
-    The engine starts searches on a schedule, whether or not earlier ones
-    have finished. If the storage slows to `seconds` per search, that many
-    seconds of searches hold their sockets at once. At 100 TB per day that
-    is about 16,000 sockets.
-    """
-    profiles = config["query_profiles"]
-    total = sum(p["weight"] for p in profiles)
-    reads = sum(
-        p["weight"] / total
-        * (3 * (p["num_search_fields"] * p["num_terms"] * 3 + p["fieldnorm_fields"] + 1)
-           + p.get("docs_returned", 0))
-        for p in profiles
-    )
-    return int(op_mix.query_qps * reads * seconds) + 4 * op_mix.num_indexer_nodes + 256
 
 
-def cmd_load(args, run):
-    from src.qw_s3_client import QwS3Client, ensure_file_descriptors
-    from src.load_engine import choose_engine
-
-    engine, binary = choose_engine(getattr(args, "engine", "auto"), args.tier)
-    constants = run.config["model_constants"]
-    op_mix = compute_op_mix(args.tier, run.config)
-    # Check before any request, so the run stops in a second instead of
-    # failing part way through a long soak.
-    needed = load_file_descriptors(run.config)
-    if engine == "rust":
-        needed = max(needed, engine_file_descriptors(run.config, op_mix))
-    run.record["file_descriptor_limit"] = ensure_file_descriptors(
-        needed, " or test a smaller tier"
-    )
-    cfg = client_config(args, run, constants["s3_max_concurrency_per_node"])
-    client = QwS3Client(cfg)
-    client.ensure_bucket(args.bucket)
-    run.record["op_mix"] = dataclasses.asdict(op_mix)
-    run.record["engine"] = {"name": engine}
-    stop = threading.Event()
-    watch = PauseWatch(stop)
-    watch.start()
-    prefix = f"qwcert/{run.manifest['run_id']}/{args.tier}"
-    probe_errors = []
-    start = time.time()
-    run.record["measurement_started_epoch"] = start
-    run.save()
-    print(
-        f"Running {args.tier} for {args.duration_min:g} minutes, flavor {args.flavor},"
-        f" {engine} load engine."
-    )
-
-    def probes():
-        from src.consistency_probes import run_consistency_probes
-
-        try:
-            run_consistency_probes(
-                client,
-                args.bucket,
-                prefix,
-                args.duration_min,
-                interval_s=5,
-                deadline_s=run.config["pass_fail_bands"]["consistency_probe_deadline_s"],
-                out_path=run.path / "consistency.jsonl",
-                stop_event=stop,
-            )
-        except Exception as error:
-            probe_errors.append(
-                {"worker": "probes", "type": type(error).__name__, "message": str(error)}
-            )
-            stop.set()
-
-    prober = threading.Thread(target=probes, daemon=True)
-    try:
-        if engine == "rust":
-            failures = run_rust_load(args, run, cfg, op_mix, constants, prefix, binary,
-                                     stop, prober, probe_errors)
-        else:
-            failures = run_python_load(args, run, client, op_mix, constants, prefix,
-                                       stop, prober, probe_errors)
-        if failures:
-            failures = [redact(f, args) for f in failures]
-            run.record["worker_errors"] = failures
-            run.save()
-            first = failures[0]
-            raise RuntimeError(
-                f"The {first['worker']} worker stopped: {first['type']}: "
-                f"{first['message'][:300]}. The run is incomplete; its"
-                " measurements so far are kept, and the cause is saved in"
-                " manifest.json under worker_errors."
-            )
-    finally:
-        stop.set()
-        if prober.ident:  # it starts only once the workload has started
-            prober.join(timeout=60)
-        start = run.record.get("measurement_started_epoch", start)
-        run.record.setdefault(
-            "measurement_duration_s", min(time.time() - start, args.duration_min * 60)
-        )
-        run.record["pauses"] = watch.pauses
-        run.save()
-        if watch.pauses:
-            total = sum(p["seconds"] for p in watch.pauses)
-            print(
-                f"Warning: this machine stopped running for {total:g} seconds"
-                " during the workload. The report leaves that time out.",
-                file=sys.stderr,
-            )
 
 
-def run_rust_load(args, run, cfg, op_mix, constants, prefix, binary, stop, prober,
-                  probe_errors):
-    """Send the workload with the Rust engine. The visibility checks stay in
-    Python: they send one request every few seconds."""
-    from src.ingest_merge_sim import MERGED_SPLIT_CAP_MIB
-    from src.load_engine import engine_digest, engine_settings, run_engine
-    from src.qw_s3_client import MULTIPART_THRESHOLD_BYTES
-
-    settings = engine_settings(
-        cfg, args.bucket, prefix, op_mix, constants, run.config["query_profiles"],
-        args.duration_min * 60, run.path, MERGED_SPLIT_CAP_MIB * 1024 * 1024,
-        MULTIPART_THRESHOLD_BYTES, int(constants["multipart_part_gb"] * 1024**3),
-    )
-    run.record["engine"].update(binary_sha256=engine_digest(binary))
-
-    def started(event):
-        # The engine's own start time, so the measured windows line up with
-        # its first request.
-        run.record["measurement_started_epoch"] = event["epoch"]
-        run.save()
-        prober.start()
-
-    keep = {}
-    try:
-        summary = run_engine(binary, settings, stop, on_started=started, keep=keep)
-    finally:
-        summary = keep.get("summary")
-        if summary:
-            run.record["measurement_duration_s"] = summary["measurement_duration_s"]
-            run.record["live_splits_at_end"] = summary["live_splits_at_end"]
-            run.record["engine"].update(
-                version=summary.get("engine_version"),
-                searches=summary.get("searches"),
-                machine=summary.get("machine"),
-                stopped_by=summary.get("stopped_by"),
-            )
-            run.save()
-    if prober.ident:
-        prober.join(timeout=60)
-    return probe_errors + summary.get("worker_errors", [])
 
 
-def run_python_load(args, run, client, op_mix, constants, prefix, stop, prober,
-                    probe_errors):
-    """Send the workload from this Python process. Enough for 100GB only."""
-    from src.ingest_merge_sim import run_ingest_merge_sim, SplitKeyRegistry
-    from src.query_sim import run_query_sim
-
-    registry = SplitKeyRegistry()
-    threads, sinks = [], []
-    try:
-        workers, sink = run_ingest_merge_sim(
-            client,
-            args.bucket,
-            prefix,
-            op_mix,
-            args.duration_min,
-            run.path / "ingest_merge.jsonl",
-            registry,
-            merge_factor=constants["merge_factor"],
-            commit_timeout_s=constants["commit_timeout_s"],
-            gc_grace_s=constants["gc_grace_period_s"],
-            stop_event=stop,
-            block=False,
-        )
-        threads.extend(workers)
-        sinks.append(sink)
-        workers, sink = run_query_sim(
-            client,
-            args.bucket,
-            registry.snapshot,
-            run.config["query_profiles"],
-            op_mix.query_qps,
-            args.duration_min,
-            run.path / "query.jsonl",
-            stop_event=stop,
-            block=False,
-        )
-        threads.extend(workers)
-        sinks.append(sink)
-        prober.start()
-        for worker in threads:
-            worker.join()
-        prober.join()
-        return probe_errors + [e for sink in sinks for e in sink.errors]
-    finally:
-        stop.set()
-        # Let in-flight writes finish before closing their sinks, including on Ctrl-C.
-        for worker in threads:
-            worker.join()
-        for sink in sinks:
-            sink.close()
-        run.record["measurement_duration_s"] = min(
-            time.time() - run.record["measurement_started_epoch"], args.duration_min * 60
-        )
-        run.record["live_splits_at_end"] = len(registry.snapshot())
-        run.save()
 
 
 def keep_awake():
@@ -510,49 +291,6 @@ def cleanup_run(run_dir, access_key, secret_key, session=None, verify_tls=True):
     return summary
 
 
-def cmd_profile(args, parser):
-    """Write the bundled AWS reference profile from a measured AWS run."""
-    import yaml
-
-    from src.reference_profile import (
-        DEFAULT_PROFILE, PROFILE_DIR, derive_profile, load_profile, render_profile,
-    )
-
-    values, errors, warnings = derive_profile(args.run_dir)
-    for warning in warnings:
-        print(f"Warning: {warning}", file=sys.stderr)
-    if errors:
-        parser.error(
-            "This run cannot give honest reference numbers: " + " ".join(errors)
-        )
-    if not args.out and os.environ.get("BYOC_CONTAINER"):
-        # The bundled profile is inside the image, and would disappear with
-        # the container. Write to a file in the repository instead.
-        raise ValueError(
-            "In the container, pass --out with the profile file to write, for"
-            " example --out config/reference_profiles/" + DEFAULT_PROFILE + ".yaml"
-            " from the repository folder."
-        )
-    out = Path(args.out or PROFILE_DIR / (DEFAULT_PROFILE + ".yaml"))
-    old = yaml.safe_load(out.read_text()) if out.exists() else {}
-    version = int(old.get("version", 0)) + 1
-    text = render_profile(values, old.get("id", DEFAULT_PROFILE), version)
-    out.write_text(text)
-    load_profile(str(out))  # refuse to leave a profile behind that will not load
-
-    def before(section, field):
-        return old.get(section, {}).get(field, "-")
-
-    print(f"Wrote {out}, version {version}, from run {values['run_id']}.")
-    print(f"  {'value':<24}{'before':>10}{'now':>10}")
-    for section, field in (
-        ("latency", "first_byte_p99_s"), ("latency", "fanout_tail_factor"),
-        ("latency", "footer_p99_s"), ("latency", "delete_p99_s"),
-        ("throughput", "per_stream_mb_s"), ("throughput", "upload_per_stream_mb_s"),
-    ):
-        print(f"  {field:<24}{before(section, field)!s:>10}{values[field]!s:>10}")
-    print("Review the change with `git diff`, then commit it.")
-    return 0
 
 
 def cmd_cleanup(args, parser):
@@ -568,27 +306,6 @@ def cmd_cleanup(args, parser):
             session_token(args), tls_setting(args),
         )
         complete = complete and summary["complete"]
-    if args.old_compat_objects:
-        from src.cleanup import clean_old_compat_objects
-        from src.qw_s3_client import QwS3Client, QwS3Config
-        from src.run_store import read_json
-
-        # Once per bucket the runs used, never a bucket you did not name.
-        targets = {}
-        for run_dir in args.run_dir:
-            identity = read_json(Path(run_dir) / "manifest.json")["identity"]
-            targets[(identity["endpoint"], identity["bucket"])] = identity["region"]
-        for (endpoint, bucket), region in targets.items():
-            client = QwS3Client(QwS3Config.from_flavor(
-                "none", endpoint, args.access_key, args.secret_key, region,
-                verify_tls=tls_setting(args), session_token=session_token(args),
-            ))
-            result = clean_old_compat_objects(client, bucket)
-            print(
-                f"Deleted {result['old_compat_objects_deleted']} compatibility"
-                f" objects left by older versions in {bucket}."
-            )
-            complete = complete and not result["errors"]
     return 0 if complete else 1
 
 
@@ -608,17 +325,13 @@ STAGE_ALIASES = {
     "read-concurrency": "fanout",
     "write-concurrency": "put-fanout",
 }
-# This is a validation, not a formal certification. `certify` was the
-# command's first name, and still works.
-COMMAND_ALIASES = {"certify": "validate"}
 
 STAGES = {
     "check-machine": (
         "Check this machine and its distance to the storage",
         "Measures the cores, memory, free disk and open-file limit of this"
         " machine, and the network round trip to the storage. It compares them"
-        " with what the tier needs. It warns, and never stops a run. validate"
-        " runs it first.",
+        " with what the tier needs. It warns, and never stops a run.",
     ),
     "compat": (
         "Check S3 behavior and recommend a flavor",
@@ -634,11 +347,6 @@ STAGES = {
         "Measure whether concurrent writes stay concurrent",
         "The same sweep for uploads, which is how the indexer writes splits.",
     ),
-    "load": (
-        "Run the workload-shaped soak at one throughput tier",
-        "Generates the indexer, merger, searcher and janitor operation mix for the"
-        " chosen tier, then records every request.",
-    ),
 }
 
 # Connection settings, and the environment variables that can supply them.
@@ -650,15 +358,6 @@ ENV_DEFAULTS = {
     "region": ("QW_S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"),
     "session_token": ("QW_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
 }
-AWS_ENV_DEFAULTS = {
-    "aws_endpoint": ("QW_AWS_ENDPOINT",),
-    "aws_bucket": ("QW_AWS_BUCKET",),
-    "aws_access_key": ("QW_AWS_ACCESS_KEY", "AWS_ACCESS_KEY_ID"),
-    "aws_secret_key": ("QW_AWS_SECRET_KEY", "AWS_SECRET_ACCESS_KEY"),
-    "aws_region": ("QW_AWS_REGION",),
-    "aws_session_token": ("QW_AWS_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
-}
-
 
 def env_default(names):
     for name in names:
@@ -668,35 +367,32 @@ def env_default(names):
     return None
 
 
-def add_connection_options(parser, prefix="", defaults=ENV_DEFAULTS):
+def add_connection_options(parser, defaults=ENV_DEFAULTS):
     """Add endpoint, bucket, credential and region options.
 
     Every one of them can come from an environment variable instead, so the
     usual command is short. Put the exports in a file and source it.
     """
     for option in ("endpoint", "bucket", "access-key", "secret-key"):
-        key = prefix + option.replace("-", "_")
-        names = defaults[key]
+        names = defaults[option.replace("-", "_")]
         parser.add_argument(
-            "--" + prefix.replace("_", "-") + option,
+            "--" + option,
             default=env_default(names),
             help="Defaults to $" + ", $".join(names),
         )
-    names = defaults[prefix + "region"]
+    names = defaults["region"]
     parser.add_argument(
-        "--" + prefix.replace("_", "-") + "region",
+        "--region",
         default=env_default(names) or "us-east-1",
         help="Defaults to $" + ", $".join(names) + ", then us-east-1",
     )
-    names = defaults[prefix + "session_token"]
+    names = defaults["session_token"]
     parser.add_argument(
-        "--" + prefix.replace("_", "-") + "session-token",
+        "--session-token",
         default=env_default(names),
         help="Needed for temporary keys, which start with ASIA. Defaults to $"
         + ", $".join(names),
     )
-    if prefix:
-        return
     # On-premises appliances usually present a certificate from a private
     # certificate authority (CA). Without one of these, the run can only use
     # plain HTTP, which is not how the endpoint runs in production.
@@ -714,24 +410,23 @@ def add_connection_options(parser, prefix="", defaults=ENV_DEFAULTS):
     )
 
 
-def describe_credentials(args, argv, prefix="", label="Endpoint under test"):
+def describe_credentials(args, argv, label="Endpoint under test"):
     """Say which source supplied the keys. Never print a secret.
 
     The access key ID is not a secret, and its first four letters tell
     long-term keys (AKIA) from temporary ones (ASIA). That one fact explains
     most signature errors, so it is worth showing.
     """
-    defaults = AWS_ENV_DEFAULTS if prefix else ENV_DEFAULTS
-    flag = "--" + (prefix + "access_key").replace("_", "-")
+    flag = "--access-key"
     if any(a == flag or a.startswith(flag + "=") for a in argv):
         source = "the command line"
     else:
         source = next(
-            ("$" + n for n in defaults[prefix + "access_key"] if os.environ.get(n)),
+            ("$" + n for n in ENV_DEFAULTS["access_key"] if os.environ.get(n)),
             "nowhere",
         )
-    key = getattr(args, prefix + "access_key", None) or ""
-    token = getattr(args, prefix + "session_token", None)
+    key = getattr(args, "access_key", None) or ""
+    token = getattr(args, "session_token", None)
     line = f"{label}: keys from {source}, access key {key[:4]}…"
     if key.startswith("ASIA"):
         line += " (temporary, " + ("with" if token else "WITHOUT") + " a session token)"
@@ -743,30 +438,29 @@ def describe_credentials(args, argv, prefix="", label="Endpoint under test"):
         )
 
 
-def require_connection(parser, args, prefix="", label="the endpoint under test"):
+def require_connection(parser, args, label="the endpoint under test"):
     """Fail early, naming the flag and the environment variable for each gap.
 
     An empty value is reported separately. A shell variable that is unset
     expands to an empty argument, so the flag looks present on the command
     line while carrying nothing.
     """
-    defaults = AWS_ENV_DEFAULTS if prefix else ENV_DEFAULTS
     missing = []
     for option in ("endpoint", "bucket", "access_key", "secret_key"):
-        value = getattr(args, prefix + option, None)
+        value = getattr(args, option, None)
         if value:
             continue
-        flag = "--" + (prefix + option).replace("_", "-")
+        flag = "--" + option.replace("_", "-")
         if value == "":
             missing.append(f"{flag} is empty; check the shell variable you passed to it")
         else:
-            missing.append(f"{flag}, or ${defaults[prefix + option][0]}")
+            missing.append(f"{flag}, or ${ENV_DEFAULTS[option][0]}")
     if missing:
         parser.error(f"Missing connection settings for {label}: " + "; ".join(missing))
 
 
 def stage_namespace(args, cmd, flavor, **extra):
-    """Build the arguments one stage needs, from the validate arguments."""
+    """Build the arguments one stage needs, from the synthetic arguments."""
     return argparse.Namespace(
         cmd=cmd,
         endpoint=args.endpoint,
@@ -784,177 +478,12 @@ def stage_namespace(args, cmd, flavor, **extra):
     )
 
 
-def cmd_validate(args, config, parser):
-    """Run every stage in order, then write the report.
-
-    This exists because the stage-by-stage flow has two manual steps that are
-    easy to get wrong: copying the recommended flavor out of the compatibility
-    output, and reusing the same run directory. Both are automatic here.
-    """
-    # Check the reference credentials before the soak, not after it. Finding
-    # them missing at the end would waste the whole run.
-    if args.with_aws_baseline:
-        if not args.aws_endpoint:
-            args.aws_endpoint = f"https://s3.{args.aws_region}.amazonaws.com"
-        require_connection(parser, args, "aws_", "the AWS S3 baseline")
-    from src.load_engine import choose_engine
-
-    try:
-        engine, _ = choose_engine(args.engine, args.tier)
-    except ValueError as error:
-        parser.error(str(error))
-    if engine == "rust" and args.insecure_skip_tls_verify:
-        parser.error(
-            "The Rust load engine always verifies the endpoint certificate."
-            " Pass --ca-bundle instead of --insecure-skip-tls-verify."
-        )
-    if args.run_dir is None:
-        args.run_dir = str(default_run_dir())
-    steps = 6 + bool(args.with_aws_baseline) + (not args.keep_objects)
-    print(f"Run directory: {args.run_dir}")
-
-    print(f"\nStep 1 of {steps}: test machine")
-    machine = stage_namespace(args, "machine", None, tier=args.tier)
-    machine.func = cmd_machine
-    run_stage(machine, config, announce=False)
-
-    print(f"\nStep 2 of {steps}: compatibility")
-    compat = stage_namespace(args, "compat", "auto")
-    compat.chosen_flavor = None if args.flavor == "auto" else args.flavor
-    compat.func = cmd_compat
-    run_stage(compat, config, announce=False)
-    from src.run_store import read_json
-
-    from src.compat_checks import setup_failure
-    from src.qw_s3_client import flavor_label
-
-    result = read_json(Path(args.run_dir) / "compat.json")
-    flavor = result["recommended_flavor"]
-    if args.flavor != "auto":
-        chosen = result["attempts"].get(args.flavor, {})
-        if not chosen.get("all_passed"):
-            failed = [
-                name
-                for name, check in chosen.get("results", {}).items()
-                if not check.get("passed")
-            ]
-            parser.error(
-                f"The settings you chose, {flavor_label(args.flavor)}, did not pass"
-                " every compatibility check"
-                + (": " + ", ".join(failed) if failed else "")
-                + ". Measuring performance with them would test settings that"
-                " do not work. Read compat.md in the run directory."
-            )
-        flavor = args.flavor
-    if not flavor:
-        failure = setup_failure(result)
-        if failure:
-            # Nothing was tested. Saying "no flavor passed" here sends people
-            # looking for a compatibility problem that does not exist.
-            parser.error(
-                "Could not connect to the endpoint, so no check ran.\n  "
-                + failure["error"][:300]
-                + ("\n  Likely cause: " + failure["hint"] if failure["hint"] else "")
-            )
-        parser.error(
-            "No flavor passed every compatibility check, so the performance stages"
-            " would measure a configuration that does not work. Read compat.md in"
-            " the run directory, then fix the endpoint or supply a custom"
-            " configuration."
-        )
-    how = "you chose" if args.flavor != "auto" else "the compatibility check picked"
-    print(f"Using {flavor_label(flavor)} for the remaining steps, as {how}.")
-
-    print(f"\nStep 3 of {steps}: read concurrency")
-    sweep = stage_namespace(
-        args, "fanout", flavor, levels=args.levels, repeats=args.repeats,
-        object_size_mb=8.0,
-    )
-    sweep.func = cmd_sweep
-    run_stage(sweep, config, announce=False)
-
-    print(f"\nStep 4 of {steps}: write concurrency")
-    sweep = stage_namespace(
-        args, "put-fanout", flavor, levels=args.levels, repeats=args.repeats,
-        object_size_kb=512.0,
-    )
-    sweep.func = cmd_sweep
-    run_stage(sweep, config, announce=False)
-
-    print(f"\nStep 5 of {steps}: workload soak, {args.tier}")
-    load = stage_namespace(
-        args, "load", flavor, tier=args.tier, duration_min=args.duration_min,
-        engine=args.engine,
-    )
-    load.func = cmd_load
-    failure = None
-    try:
-        run_stage(load, config, announce=False)
-    except RuntimeError as error:
-        # The report reads partial evidence, so write it anyway. It shows
-        # which steps finished, and everything measured before the stop.
-        failure = str(error)
-        print(f"\nThe workload step stopped early. {failure}", file=sys.stderr)
-
-    baseline = None
-    if args.with_aws_baseline and failure is None:
-        print(f"\nStep 6 of {steps}: the same workload against AWS S3")
-        baseline = args.baseline_run_dir or str(default_run_dir())
-        reference = argparse.Namespace(
-            cmd="load",
-            endpoint=args.aws_endpoint,
-            bucket=args.aws_bucket,
-            access_key=args.aws_access_key,
-            secret_key=args.aws_secret_key,
-            session_token=args.aws_session_token,
-            region=args.aws_region,
-            run_dir=baseline,
-            # The baseline must match the vendor run on these three, or the
-            # report cannot compare them. Running both legs here guarantees it.
-            runner_location=args.runner_location,
-            flavor="aws",
-            tier=args.tier,
-            duration_min=args.duration_min,
-            engine=args.engine,
-            func=cmd_load,
-        )
-        print(f"Reference directory: {baseline}")
-        run_stage(reference, config, announce=False)
-
-    report_step = steps - (not args.keep_objects)
-    print(f"\nStep {report_step} of {steps}: report")
-    code = cmd_report(
-        argparse.Namespace(
-            run_dir=args.run_dir,
-            baseline=baseline,
-            compliance=args.compliance,
-            previous=args.previous,
-            reference=args.reference,
-            out=args.out,
-            strict=args.strict,
-        )
-    )
-    if not args.keep_objects:
-        # After the report, so a cleanup problem can never cost the report.
-        # Also after a failed workload: the objects were written all the same.
-        print(f"\nStep {steps} of {steps}: cleanup")
-        cleanup_run(
-            args.run_dir, args.access_key, args.secret_key,
-            args.session_token, tls_setting(args),
-        )
-        if baseline:
-            cleanup_run(
-                baseline, args.aws_access_key, args.aws_secret_key,
-                args.aws_session_token,
-            )
-    return 1 if failure else code
 
 
 
 def cmd_synthetic_stage(args, run):
     """Run stages of the synthetic test for this client, inside one write-once stage."""
     from src.load_engine import find_engine
-    from src.machine_check import measure
     from src.qw_s3_client import QwS3Client
     from src.search_profile import load_profile
     from src.synthetic_baseline import load_baselines
@@ -1001,7 +530,6 @@ def cmd_synthetic(args, config, parser):
     measured, projected or not verified.
     """
     from src.load_engine import BUILD_COMMAND, find_engine
-    from src.qw_s3_client import FLAVOR_PRESETS
     from src.search_profile import ProfileError, load_profile
     from src.synthetic_baseline import PROVIDERS, BaselineError, load_baselines, provider_endpoint
 
@@ -1025,7 +553,7 @@ def cmd_synthetic(args, config, parser):
             parser.error("--baseline-provider must be aws or gcs.")
         args.flavor = PROVIDERS[args.baseline_provider]["flavor"]
         args.endpoint = args.endpoint or provider_endpoint(args.baseline_provider, args.region)
-        require_connection(parser, args, "", f"{PROVIDERS[args.baseline_provider]['name']} (the baseline)")
+        require_connection(parser, args, f"{PROVIDERS[args.baseline_provider]['name']} (the baseline)")
     if args.run_dir is None:
         args.run_dir = str(default_run_dir())
     first_client = args.client_index == 0
@@ -1123,21 +651,6 @@ def cmd_synthetic_report(args):
     return 0
 
 
-def cmd_report(args):
-    from src.report_model import build_report
-    from src.report_render import write_reports
-
-    report = build_report(
-        args.run_dir, args.baseline, args.compliance, args.previous, args.reference
-    )
-    out = args.out or str(Path(args.run_dir) / "report.html")
-    for file in write_reports(report, out, args.run_dir):
-        print(f"Report written: {file}")
-    print(f"Overall: {report['verdict']}")
-    print(f"Latency graded against: {report['reference']['basis']}")
-    if args.strict and report["verdict"] != "PASS":
-        return 1
-    return 0
 
 
 def positive(value):
@@ -1187,42 +700,7 @@ def parse_levels(value):
     return values
 
 
-def add_report_options(parser):
-    from src.reference_profile import DEFAULT_PROFILE, NO_PROFILE, available_profiles
 
-    parser.add_argument(
-        "--reference",
-        default=DEFAULT_PROFILE,
-        help="Bundled latency reference used when no --baseline is supplied."
-        f" One of: {', '.join(available_profiles())}, a path to a profile file,"
-        f" or {NO_PROFILE} to leave latency criteria inconclusive."
-        f" Default: {DEFAULT_PROFILE}.",
-    )
-    parser.add_argument(
-        "--compliance",
-        help="External s3-tests or mint evidence; see docs/measurement_policy.md.",
-    )
-    parser.add_argument(
-        "--previous", help="Prior report.json, for an informational comparison."
-    )
-    parser.add_argument(
-        "--out",
-        help="Output path ending in .html, .md or .json; all three are written.",
-    )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Exit 1 when the result is not PASS, after saving the report.",
-    )
-
-
-ENGINE_HELP = (
-    "Which load engine sends the workload. rust uses every core and the same"
-    " S3 library as BYOC; build it once with `cargo build --release"
-    " --manifest-path loadgen/Cargo.toml`. python needs no build, but one"
-    " process can only send the 100GB tier. auto (default) uses rust when it"
-    " is built, and python for 100GB otherwise."
-)
 
 
 def build_parser():
@@ -1239,76 +717,10 @@ def build_parser():
     )
     sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    one_shot = sub.add_parser(
-        "validate",
-        aliases=list(COMMAND_ALIASES),
-        help="Run every stage in order, then write the report (start here)",
-        description=cmd_validate.__doc__,
-    )
-    add_connection_options(one_shot)
-    one_shot.add_argument(
-        "--tier",
-        required=True,
-        choices=["100GB", "1TB", "10TB", "100TB", "1PB", "10PB"],
-        help="Daily log ingestion volume to simulate.",
-    )
-    one_shot.add_argument(
-        "--duration-min",
-        type=positive,
-        default=30.0,
-        help="Soak length in minutes. Use 1 for a first smoke run.",
-    )
-    one_shot.add_argument(
-        "--flavor",
-        default="auto",
-        choices=["auto", *FLAVOR_PRESETS],
-        help="Settings to test with. By default (auto), the compatibility check"
-        " picks the mildest settings that work. Choose one to test the settings"
-        " you will deploy. It must still pass the compatibility checks.",
-    )
-    one_shot.add_argument(
-        "--levels",
-        type=parse_levels,
-        help="Concurrency levels for both sweeps, comma separated. Keep this"
-        " small on a smoke run.",
-    )
-    one_shot.add_argument("--repeats", type=positive_int, default=3)
-    one_shot.add_argument(
-        "--run-dir", help="Bundle directory. A new timestamped one is made by default."
-    )
-    one_shot.add_argument(
-        "--runner-location",
-        default="unspecified",
-        help="Label for where this machine runs, such as ec2-us-east-1a-runner-01.",
-    )
-    one_shot.add_argument(
-        "--with-aws-baseline",
-        action="store_true",
-        help="Also run the same workload against AWS S3 from this machine, and"
-        " compare. Latency criteria stay inconclusive without it.",
-    )
-    add_connection_options(one_shot, "aws_", AWS_ENV_DEFAULTS)
-    one_shot.add_argument(
-        "--baseline-run-dir", help="Where to write the AWS baseline bundle."
-    )
-    one_shot.add_argument("--confirm-extreme-cost", action="store_true")
-    one_shot.add_argument(
-        "--engine", default="auto", choices=["auto", "rust", "python"], help=ENGINE_HELP
-    )
-    one_shot.add_argument(
-        "--keep-objects",
-        action="store_true",
-        help="Leave the test objects in the bucket. By default, the last step"
-        " deletes every object this run wrote, and nothing else.",
-    )
-    add_report_options(one_shot)
-    one_shot.set_defaults(func=None)
-
     for name, (summary, description) in STAGES.items():
         stage = STAGE_ALIASES.get(name, name)
         p = sub.add_parser(
             name,
-            # check-machine is new, so it has no older name to keep.
             aliases=[stage] if stage != name and name != "check-machine" else [],
             help=summary,
             description=description,
@@ -1335,7 +747,7 @@ def build_parser():
             p.add_argument(
                 "--tier",
                 required=True,
-                choices=["100GB", "1TB", "10TB", "100TB", "1PB", "10PB"],
+                choices=["10TB", "100TB"],
                 help="Daily log ingestion volume the machine must send.",
             )
             p.set_defaults(func=cmd_machine)
@@ -1357,25 +769,6 @@ def build_parser():
             else:
                 p.add_argument("--object-size-kb", type=positive, default=512.0)
             p.set_defaults(func=cmd_sweep)
-        if name == "load":
-            p.add_argument(
-                "--tier",
-                required=True,
-                choices=["100GB", "1TB", "10TB", "100TB", "1PB", "10PB"],
-                help="Daily log ingestion volume to simulate.",
-            )
-            p.add_argument(
-                "--duration-min",
-                type=positive,
-                default=30.0,
-                help="Soak length in minutes. Use 1 for a first smoke run.",
-            )
-            p.add_argument("--confirm-extreme-cost", action="store_true")
-            p.add_argument(
-                "--engine", default="auto", choices=["auto", "rust", "python"],
-                help=ENGINE_HELP,
-            )
-            p.set_defaults(func=cmd_load)
 
     p = sub.add_parser(
         "cleanup",
@@ -1398,39 +791,7 @@ def build_parser():
             "--" + option, default=env_default(names), help="Defaults to $" + ", $".join(names)
         )
     p.add_argument("--insecure-skip-tls-verify", action="store_true")
-    p.add_argument(
-        "--old-compat-objects",
-        action="store_true",
-        help="Also delete compatibility objects that versions before this one"
-        " left in the shared compat/ folder. Only names the tool generated are"
-        " removed.",
-    )
     p.set_defaults(func=cmd_cleanup)
-
-    p = sub.add_parser(
-        "profile",
-        help="Write the bundled AWS reference profile from a measured AWS run",
-        description="Reads a finished run against AWS S3, recorded from an EC2"
-        " instance in the bucket's region, and writes the reference profile"
-        " the report grades against. It refuses runs that cannot give honest"
-        " numbers.",
-    )
-    p.add_argument("--run-dir", required=True, help="A finished `validate` run against AWS S3.")
-    p.add_argument("--out", help="Profile file to write. Default: the bundled profile.")
-    p.set_defaults(func=cmd_profile)
-
-    p = sub.add_parser(
-        "report",
-        help="Build the HTML, JSON and Markdown report from a finished bundle",
-        description="Reads only the recorded evidence. It needs no credentials and"
-        " makes no S3 requests.",
-    )
-    p.add_argument("--run-dir", required=True)
-    p.add_argument(
-        "--baseline", help="AWS baseline run directory, for the latency comparison."
-    )
-    add_report_options(p)
-    p.set_defaults(func=cmd_report)
 
     p = sub.add_parser(
         "synthetic",
@@ -1506,14 +867,10 @@ def main(argv=None):
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
-    args.cmd = COMMAND_ALIASES.get(args.cmd, STAGE_ALIASES.get(args.cmd, args.cmd))
+    args.cmd = STAGE_ALIASES.get(args.cmd, args.cmd)
     try:
-        if args.cmd == "report":
-            return cmd_report(args)
         if args.cmd == "cleanup":
             return cmd_cleanup(args, parser)
-        if args.cmd == "profile":
-            return cmd_profile(args, parser)
         if args.cmd == "synthetic-report":
             return cmd_synthetic_report(args)
         if args.cmd == "synthetic" and args.baseline_provider and not args.endpoint:
@@ -1522,25 +879,10 @@ def main(argv=None):
         require_connection(parser, args)
         keep_awake()
         describe_credentials(args, argv)
-        if getattr(args, "with_aws_baseline", False):
-            describe_credentials(args, argv, "aws_", "AWS baseline")
         config = load_config()
-        # The machine check writes nothing to the storage, so it costs nothing.
-        if (
-            args.cmd != "machine"
-            and getattr(args, "tier", None) in config.get("extreme_tiers", {})
-            and not getattr(args, "confirm_extreme_cost", False)
-        ):
-            parser.error(
-                "Extreme tiers require --confirm-extreme-cost because they can incur substantial storage and transfer costs."
-            )
-        if args.cmd == "validate":
-            return cmd_validate(args, config, parser)
         if args.cmd == "synthetic":
             return cmd_synthetic(args, config, parser)
-        path = run_stage(args, config)
-        tool = "byoc-s3" if os.environ.get("BYOC_CONTAINER") else "python run_validation.py"
-        print(f"\nGenerate the report: {tool} report --run-dir {path}")
+        run_stage(args, config)
         return 0
     except (ValueError, OSError, KeyError) as error:
         parser.error(str(error))

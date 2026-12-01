@@ -41,7 +41,7 @@ def check_prefix(prefix: str) -> str:
 SYNTHETIC_MAX_CONCURRENCY = 10_000
 
 # One BYOC searcher sends at most this many S3 requests at once: `QW_S3_MAX_CONCURRENCY` in
-# BYOC (`s3_max_concurrency_per_node` in config/tiers.yaml). A cluster of N searchers sends
+# BYOC (`s3_max_concurrency_per_node` in the BYOC configuration). A cluster of N searchers sends
 # N times as many. The engine caps its requests the same way, so it never holds more open
 # connections than the real searchers would.
 SEARCHER_CONCURRENCY = 10_000

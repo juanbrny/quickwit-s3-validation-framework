@@ -950,6 +950,179 @@ def cmd_validate(args, config, parser):
     return 1 if failure else code
 
 
+
+def cmd_synthetic_stage(args, run):
+    """Run stages of the synthetic test for this client, inside one write-once stage."""
+    from src.load_engine import find_engine
+    from src.machine_check import measure
+    from src.qw_s3_client import QwS3Client
+    from src.search_profile import load_profile
+    from src.synthetic_baseline import load_baselines
+    from src.synthetic_stages import Plan, StageRunner
+
+    profile = load_profile(args.profile)
+    cfg = client_config(args, run, 10_000)
+    QwS3Client(cfg).ensure_bucket(args.bucket)
+    baselines = load_baselines(args.baseline or [], profile.name)
+    # The machine check ran before this stage. Its facts go into S0.
+    machine = run.manifest["stages"].get("machine", {}).get("machine")
+    plan = Plan(
+        step_s=args.step_minutes * 60, burst_step_s=args.burst_step_seconds, cold_s=args.cold_minutes * 60, soak_s=args.soak_minutes * 60,
+        peak_s=args.peak_minutes * 60, clients=args.clients, client_index=args.client_index, seed=args.seed,
+        soak_start_at=args.soak_start_at, tier=args.soak_tier, only=args.only, max_tier=args.max_tier,
+        run_all_steps=args.run_all_steps,
+        **({"s3_rates": tuple(args.s3_rates)} if args.s3_rates else {}),
+        **({"s4_rates": tuple(args.s4_rates)} if args.s4_rates else {}),
+        node_address=None if args.baseline_provider else args.node_address,
+        node_addresses=tuple(args.node_addresses or ()),
+    )
+    runner = StageRunner(find_engine(), profile, cfg, args.bucket, run.path, run.manifest["run_id"], plan,
+                         baselines=baselines, announce=print, machine_facts=machine)
+    run.record["engine"] = {"name": "rust"}
+    run.save()
+    results = runner.run(args.phase)
+    run.record["soak_tier"] = results.get("soak_tier")
+    run.record["stopped_at"] = results.get("stopped_at")
+    if args.baseline_provider and not results.get("stopped_at") and args.phase != "build":
+        from src.synthetic_baseline import make_baseline, save_baseline
+
+        baseline = make_baseline(results, provider=args.baseline_provider, region=args.region,
+                                 run_id=run.manifest["run_id"], machine=args.runner_location, profile=profile.name)
+        path = save_baseline(baseline, run.path / f"baseline-{args.baseline_provider}.json")
+        print(f"Baseline written: {path}")
+
+
+def cmd_synthetic(args, config, parser):
+    """Run the synthetic test: stages S0 to S7, then the report.
+
+    The test sends the S3 requests of BYOC at two tiers, for search and ingestion
+    together. It never sends more than two 10 GbE clients can carry, and it never
+    stores more than 5 TB. It projects the rest. Every value in the report is
+    measured, projected or not verified.
+    """
+    from src.load_engine import BUILD_COMMAND, find_engine
+    from src.qw_s3_client import FLAVOR_PRESETS
+    from src.search_profile import ProfileError, load_profile
+    from src.synthetic_baseline import PROVIDERS, BaselineError, load_baselines, provider_endpoint
+
+    if find_engine() is None:
+        parser.error(f"The synthetic test needs the Rust load engine, and it is not built. Build it once with `{BUILD_COMMAND}`.")
+    if args.insecure_skip_tls_verify:
+        parser.error("The Rust load engine always verifies the endpoint certificate. Pass --ca-bundle instead of --insecure-skip-tls-verify.")
+    if not 0 <= args.client_index < args.clients:
+        parser.error("--client-index must be 0 for the first client, and 1 for the second.")
+    if args.clients == 2 and args.phase != "build" and args.soak_start_at is None:
+        parser.error("With two clients, give both the same --soak-start-at, so their soaks start together.")
+    if args.client_index == 1 and not args.soak_tier:
+        parser.error("The second client needs --soak-tier, the tier that the first client's soak runs at.")
+    try:
+        profile = load_profile(args.profile)
+        load_baselines(args.baseline or [], profile.name)
+    except (ProfileError, BaselineError, OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.baseline_provider:
+        if args.baseline_provider not in PROVIDERS:
+            parser.error("--baseline-provider must be aws or gcs.")
+        args.flavor = PROVIDERS[args.baseline_provider]["flavor"]
+        args.endpoint = args.endpoint or provider_endpoint(args.baseline_provider, args.region)
+        require_connection(parser, args, "", f"{PROVIDERS[args.baseline_provider]['name']} (the baseline)")
+    if args.run_dir is None:
+        args.run_dir = str(default_run_dir())
+    first_client = args.client_index == 0
+    existing = first_client and args.phase != "measure" and not args.baseline_provider
+    print(f"Run directory: {args.run_dir}")
+
+    if args.phase != "measure":
+        print("\nTest machine")
+        machine = stage_namespace(args, "machine", None, tier="100TB")
+        machine.func = cmd_machine
+        run_stage(machine, config, announce=False)
+    flavor = args.flavor if args.flavor != "auto" else "none"
+    if existing:
+        print("\nCompatibility")
+        compat = stage_namespace(args, "compat", "auto")
+        compat.chosen_flavor = None if args.flavor == "auto" else args.flavor
+        compat.func = cmd_compat
+        run_stage(compat, config, announce=False)
+        from src.compat_checks import setup_failure
+        from src.run_store import read_json
+
+        result = read_json(Path(args.run_dir) / "compat.json")
+        flavor = args.flavor if args.flavor != "auto" else result["recommended_flavor"]
+        if not flavor:
+            failure = setup_failure(result)
+            parser.error("Could not connect to the endpoint, so no check ran.\n  " + failure["error"][:300] if failure
+                         else "No flavor passed every compatibility check. Read compat.md in the run directory.")
+        for stage, key, extra in (("fanout", "read concurrency", {"object_size_mb": 8.0}), ("put-fanout", "write concurrency", {"object_size_kb": 512.0})):
+            print(f"\n{key.capitalize()}")
+            sweep = stage_namespace(args, stage, flavor, levels=args.levels, repeats=args.repeats, **extra)
+            sweep.func = cmd_sweep
+            run_stage(sweep, config, announce=False)
+    elif args.phase == "measure" and first_client:
+        # The build ran in an earlier command. Its manifest names the flavor.
+        from src.run_store import read_json
+
+        manifest = read_json(Path(args.run_dir) / "manifest.json")
+        flavor = manifest["stages"].get("compat", {}).get("recommended_flavor") or flavor
+    stage = {"all": "synthetic", "build": "synthetic-build", "measure": "synthetic-measure"}[args.phase]
+    print(f"\nSynthetic test, client {args.client_index + 1} of {args.clients}, phase {args.phase}")
+    run = stage_namespace(args, stage, flavor)
+    for name in ("profile", "baseline", "baseline_provider", "node_address", "node_addresses", "clients", "client_index",
+                 "phase", "soak_start_at", "soak_tier", "only", "max_tier", "s3_rates", "s4_rates", "run_all_steps", "seed", "step_minutes", "burst_step_seconds", "cold_minutes", "soak_minutes", "peak_minutes"):
+        setattr(run, name, getattr(args, name))
+    run.func = cmd_synthetic_stage
+    failure = None
+    try:
+        run_stage(run, config, announce=False)
+    except RuntimeError as error:
+        failure = str(error)
+        print(f"\nThe synthetic test stopped early. {failure}", file=sys.stderr)
+    code = 0
+    if first_client and args.phase != "build" and not args.baseline_provider:
+        print("\nReport")
+        code = cmd_synthetic_report(argparse.Namespace(
+            run_dir=args.run_dir, second_run_dir=args.second_run_dir, declared=args.declared,
+            baseline=args.baseline, profile=args.profile, out=args.out, replace_from=None, replace_stages=None))
+    if not args.keep_objects and args.phase != "build":
+        print("\nCleanup")
+        cleanup_run(args.run_dir, args.access_key, args.secret_key, args.session_token, tls_setting(args))
+    return 1 if failure else code
+
+
+def cmd_synthetic_report(args):
+    """Build the synthetic test report from finished runs. It needs no credentials."""
+    import json
+
+    from src.search_profile import load_profile
+    from src.synthetic_baseline import load_baselines
+    from src.synthetic_report import build_report, existing_stages, load_declared, write_report
+
+    profile = load_profile(args.profile)
+    results = [json.loads((Path(args.run_dir) / "synthetic.json").read_text())]
+    if bool(args.replace_from) != bool(args.replace_stages):
+        raise ValueError("--replace-from and --replace-stages go together.")
+    if args.replace_from:
+        from src.synthetic_report import merge_results
+
+        other = json.loads((Path(args.replace_from) / "synthetic.json").read_text())
+        results[0] = merge_results(results[0], other, list(args.replace_stages))
+    if args.second_run_dir:
+        results.append(json.loads((Path(args.second_run_dir) / "synthetic.json").read_text()))
+    declared = load_declared(args.declared) if args.declared else {}
+    baselines = load_baselines(args.baseline or [], profile.name)
+    run_dirs = [args.run_dir] + ([args.second_run_dir] if args.second_run_dir else [])
+    report = build_report(profile, results, declared, baselines, existing_stages(args.run_dir), run_dirs=run_dirs)
+    out = Path(args.out) if args.out else Path(args.run_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for kind, path in write_report(report, out).items():
+        print(f"Report written: {path}")
+    for tier, t in report["tiers"].items():
+        print(f"{tier}: {t['result']}")
+    if not baselines:
+        print("No hyperscaler baseline was given, so latency is not verified.")
+    return 0
+
+
 def cmd_report(args):
     from src.report_model import build_report
     from src.report_render import write_reports
@@ -979,6 +1152,27 @@ def positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError("Must be greater than zero.")
     return number
+
+
+def parse_rates(value):
+    """A list of GET rates, like 2600,6250,9000."""
+    try:
+        rates = [float(v) for v in value.split(",") if v.strip()]
+    except ValueError:
+        rates = []
+    if not rates or any(r <= 0 for r in rates):
+        raise argparse.ArgumentTypeError(f"rates are positive numbers, comma separated; got {value!r}")
+    return [int(r) if r == int(r) else r for r in rates]
+
+
+def parse_stages(value):
+    """A list of stages like s0,s1,s6, in the order they run."""
+    order = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]
+    names = [v.strip().lower() for v in value.split(",") if v.strip()]
+    unknown = [n for n in names if n not in order]
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(f"stages are s0 to s7, comma separated; got {value!r}")
+    return tuple(sorted(set(names), key=order.index))
 
 
 def parse_levels(value):
@@ -1237,6 +1431,74 @@ def build_parser():
     )
     add_report_options(p)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser(
+        "synthetic",
+        help="Run the synthetic test of search and ingestion at two tiers",
+        description=cmd_synthetic.__doc__,
+    )
+    add_connection_options(p)
+    p.add_argument("--profile", default="search-profile-v1", help="The demand profile: a name in config/search_profiles/, or the path of a profile file.")
+    p.add_argument("--declared", help="A YAML file with the values the vendor declares: nodes, line rate, load balancer, drives, caches.")
+    p.add_argument("--baseline", action="append", help="A hyperscaler baseline file. Repeat for AWS S3 and Google Cloud Storage.")
+    p.add_argument("--baseline-provider", choices=["aws", "gcs"], help="Run as a baseline against this provider, and write its baseline file.")
+    p.add_argument("--node-address", help="The IP address of one front-end node, for the node probe (S5).")
+    p.add_argument("--node-addresses", type=lambda v: [a.strip() for a in v.split(",") if a.strip()],
+                   help="Comma-separated IP addresses of every front-end node, for a store with no load balancer.")
+    p.add_argument("--clients", type=int, choices=[1, 2], default=1, help="Client machines in the test: 1, or 2.")
+    p.add_argument("--client-index", type=int, choices=[0, 1], default=0, help="0 for the first client, 1 for the second.")
+    p.add_argument("--phase", choices=["all", "build", "measure"], default="all",
+                   help="build runs S0 and S1. measure runs S2 to S7. With two clients, build on both, then measure on both.")
+    p.add_argument("--soak-start-at", type=float, help="Unix time at which the soak starts. Give the same value to both clients.")
+    p.add_argument("--soak-tier", choices=["10TB", "100TB"],
+                   help="The tier of the soak. The second client needs it. For the first client, it forces the soak to this tier,"
+                   " whatever stage S3 showed.")
+    p.add_argument("--max-tier", choices=["10TB", "100TB"], default="100TB",
+                   help="The highest tier to test. Use 10TB for a store built for 10 TB/day: stage S3 stops at the peak of that tier"
+                   " (9,000 GETs per second), the soak runs at 10 TB/day, and the report shows that tier alone.")
+    p.add_argument("--s3-rates", type=parse_rates,
+                   help="GETs per second for each step of stage S3, comma separated, for example 2600,6250,9000,10800."
+                   " It replaces the default steps.")
+    p.add_argument("--s4-rates", type=parse_rates,
+                   help="MB/s for each step of stage S4, comma separated, for example 265,530. It replaces the default steps.")
+    p.add_argument("--run-all-steps", action="store_true",
+                   help="After a step breaks a pass limit, go on with the next steps, to measure the whole curve. A step that the"
+                   " client limited still stops them.")
+    p.add_argument("--only", type=parse_stages,
+                   help="Run only these stages, comma separated, for example s0,s1,s6. A baseline of a hyperscaler uses"
+                   " --only s0,s1,s6 --soak-tier 100TB to add the 100 TB/day soak.")
+    p.add_argument("--second-run-dir", help="The run directory of the second client, for the report.")
+    p.add_argument("--seed", type=int, default=1, help="Random seed for every choice of the load.")
+    p.add_argument("--step-minutes", type=positive, default=10.0, help="Length of each step of S3.")
+    p.add_argument("--burst-step-seconds", type=positive, default=60.0, help="Length of each step of S4 and S5. A searcher burst in BYOC lasts at most 44 seconds.")
+    p.add_argument("--cold-minutes", type=positive, default=5.0, help="Length of the cold probe, S2.")
+    p.add_argument("--soak-minutes", type=positive, default=60.0, help="Length of the soak, S6. 100 TB/day with one client runs two parts of this length.")
+    p.add_argument("--peak-minutes", type=positive, default=15.0, help="Length of the ingestion peak, S7.")
+    p.add_argument("--flavor", default="auto", choices=["auto", *FLAVOR_PRESETS],
+                   help="Settings to test with. By default (auto), the compatibility check picks them.")
+    p.add_argument("--levels", type=parse_levels, help="Concurrency levels for both sweeps, comma separated.")
+    p.add_argument("--repeats", type=positive_int, default=3)
+    p.add_argument("--run-dir", help="Run directory. A new timestamped one is made by default.")
+    p.add_argument("--runner-location", default="unspecified", help="Label for where this machine runs.")
+    p.add_argument("--keep-objects", action="store_true", help="Leave the test objects in the bucket.")
+    p.add_argument("--out", help="Folder for the report. Default: the run directory.")
+    p.set_defaults(func=None)
+
+    p = sub.add_parser(
+        "synthetic-report",
+        help="Build the synthetic test report from finished runs",
+        description=cmd_synthetic_report.__doc__,
+    )
+    p.add_argument("--run-dir", required=True, help="The run directory of the first client.")
+    p.add_argument("--second-run-dir", help="The run directory of the second client.")
+    p.add_argument("--replace-from", help="A second run of the same profile. Its stages named in --replace-stages replace the same stages of"
+                   " --run-dir. The report keeps the replaced ones as earlier attempts.")
+    p.add_argument("--replace-stages", type=parse_stages, help="The stages to take from --replace-from, for example s4,s5.")
+    p.add_argument("--profile", default="search-profile-v1")
+    p.add_argument("--declared", help="A YAML file with the values the vendor declares.")
+    p.add_argument("--baseline", action="append", help="A hyperscaler baseline file. Repeat for each provider.")
+    p.add_argument("--out", help="Folder for the report. Default: the run directory.")
+    p.set_defaults(func=cmd_synthetic_report)
     return parser
 
 
@@ -1252,6 +1514,11 @@ def main(argv=None):
             return cmd_cleanup(args, parser)
         if args.cmd == "profile":
             return cmd_profile(args, parser)
+        if args.cmd == "synthetic-report":
+            return cmd_synthetic_report(args)
+        if args.cmd == "synthetic" and args.baseline_provider and not args.endpoint:
+            from src.synthetic_baseline import provider_endpoint
+            args.endpoint = provider_endpoint(args.baseline_provider, args.region)
         require_connection(parser, args)
         keep_awake()
         describe_credentials(args, argv)
@@ -1269,6 +1536,8 @@ def main(argv=None):
             )
         if args.cmd == "validate":
             return cmd_validate(args, config, parser)
+        if args.cmd == "synthetic":
+            return cmd_synthetic(args, config, parser)
         path = run_stage(args, config)
         tool = "byoc-s3" if os.environ.get("BYOC_CONTAINER") else "python run_validation.py"
         print(f"\nGenerate the report: {tool} report --run-dir {path}")

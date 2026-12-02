@@ -20,7 +20,7 @@ The first two Scality runs did not meet these rules. The lessons are in section 
 | Store front end | Enough nodes that the load still fits when one node is down. Formula in section 4.1. |
 | Store network | At least 25 GbE per front-end node, and a back-end network that is separate from the client network |
 | Load balancing | Either none, with the client spreading over all node addresses, or a balancer that carries the full burst in both directions |
-| Drives | Flash (NVMe or SSD) for metadata. Data drives with a read speed of at least the burst demand, in total. |
+| Drives | Any drive type: NVMe, SSD, SAS or HDD. The total read speed of the data drives must reach the burst demand. Slower drives mean more drives, and often more nodes. |
 | Isolation | No other workload on the store or the clients. Wait after large deletes. |
 
 ### 1.1 Summary diagrams
@@ -36,8 +36,8 @@ The first two Scality runs did not meet these rules. The lessons are in section 
  +------------+--------------+     +-------------+-------------+
               | 10 GbE                           | 10 GbE
  +------------+----------------------------------+-------------+
- | Client network: non-blocking, RTT <= 1 ms, no proxy,         |
- | no NAT, no TLS inspection                                    |
+ | Client network: non-blocking, RTT <= 1 ms, no proxy,        |
+ | no NAT, no TLS inspection                                   |
  +------+------------------------+------------------------+-----+
         |                        |                        |
  +------+-------+        +-------+------+        +--------+-----+
@@ -46,8 +46,9 @@ The first two Scality runs did not meet these rules. The lessons are in section 
  +------+-------+        +-------+------+        +--------+-----+
         |   Back-end network (separate ports, not the client network)
  +------+------------------------+------------------------+-----+
- | Data: flash (NVMe or SSD), read speed >= 3,300 MB/s in total  |
- | Metadata: flash.  Protection as in production.                |
+ | Data: any drive type, >= 3,300 MB/s read speed in total      |
+ |   (about 4 NVMe, 11 SSD or 55 HDD drives, more is safer)     |
+ | Metadata: flash is best.  Protection as in production.       |
  +---------------------------------------------------------------+
  Load balancer: none (DNS round robin over all nodes), or one that
  carries >= 3,180 MB/s in each direction.
@@ -61,6 +62,27 @@ The first two Scality runs did not meet these rules. The lessons are in section 
 | Ingestion | 130 MB/s of writes, 100 MB/s of merge reads |
 | Burst with merge reads, for the node count | 3,280 MB/s |
 
+**10 TB/day with hard disks.** The same tier works with slower disks and more nodes. Here each node holds 24 hard disks (HDD). The network needs only 3 nodes of 25 GbE, but 120 drives are needed for twice the burst demand, so the store has 5 nodes.
+
+```
+   TEST CLIENTS  (as above: 1 required, 2 ideal, 10 GbE each)
+        |  |
+ +-------------------------------------------------------------+
+ | Client network: non-blocking, RTT <= 1 ms, no proxy,        |
+ | no NAT, no TLS inspection                                   |
+ +--+--------+--------+--------+--------+----------------------+
+    |        |        |        |        |
+ +------+ +------+ +------+ +------+ +------+
+ | N1   | | N2   | | N3   | | N4   | | N5   |   25 GbE each
+ | 24   | | 24   | | 24   | | 24   | | 24   |   24 HDD each
+ | HDD  | | HDD  | | HDD  | | HDD  | | HDD  |   = 120 HDD
+ +------+ +------+ +------+ +------+ +------+   about 7,200 MB/s
+ Metadata: flash is best.  Protection as in production.
+ Load balancer: none (DNS round robin), or >= 3,180 MB/s.
+ The network alone needs 3 nodes. The drives need 5.
+ The store must meet both numbers.
+```
+
 **100 TB/day.** Two clients are required. Each carries one part of the load, and the writes are capped at 1,060 MB/s on one client.
 
 ```
@@ -73,8 +95,8 @@ The first two Scality runs did not meet these rules. The lessons are in section 
  +------------+--------------+     +-------------+-------------+
               | 10 GbE                           | 10 GbE
  +------------+----------------------------------+-------------+
- | Client network: non-blocking, RTT <= 1 ms, no proxy,         |
- | no NAT, no TLS inspection                                    |
+ | Client network: non-blocking, RTT <= 1 ms, no proxy,        |
+ | no NAT, no TLS inspection                                   |
  +--+--------+--------+--------+--------+-----------------------+
     |        |        |        |        |
  +------+ +------+ +------+ +------+ +------+
@@ -83,9 +105,9 @@ The first two Scality runs did not meet these rules. The lessons are in section 
     |        |        |        |        |
     |   Back-end network (separate ports, not the client network)
  +--+--------+--------+--------+--------+-----------------------+
- | Data: flash, read speed >= 8,500 MB/s in total               |
- | (recommended: twice the burst demand)                        |
- | Metadata: flash.  Protection as in production.               |
+ | Data: any drive type, >= 8,500 MB/s read speed in total      |
+ |   (about 9 NVMe, 29 SSD or 141 HDD drives, more is safer)    |
+ | Metadata: flash is best.  Protection as in production.       |
  +--------------------------------------------------------------+
  Load balancer: none (DNS round robin), or one that carries
  >= 7,420 MB/s in each direction.
@@ -170,6 +192,7 @@ The 0.85 is the usable share of a link. The extra node covers one node failure.
 
 - A converged store, where the same servers answer S3 requests and keep the data, still needs these counts. The nodes also carry internal traffic.
 - Give the store at least the number in the table. More nodes make the result safer.
+- The formula counts nodes by network speed only. Drives are checked separately (section 4.4). A store with slower drives may need more nodes than the table, because each node holds a limited number of drives. The store must meet both numbers.
 
 ### 4.2 Network cards
 
@@ -188,11 +211,22 @@ The 0.85 is the usable share of a link. The extra node covers one node failure.
 
 ### 4.4 Drives
 
-- **Metadata:** flash (NVMe or SSD). Metadata sets the latency of small reads.
-- **Data drives:** the total read speed of the data drives should be at least the burst demand. The report estimates it as 60 MB/s for each HDD (hard disk drive), 300 MB/s for each SSD (solid-state drive) and 1,000 MB/s for each NVMe drive. A lower value raises the Backend-risk flag.
+The test does not ask for a drive type. It asks for a result: the data drives must read fast enough, in total, and the p99 latency must stay within the limits. A store with SAS or HDD (hard disk drive) drives can pass, as AWS S3 and Google Cloud Storage do. They reach their speed with a very large number of disks, not with fast disks. A store with slower drives can do the same with more drives, and that often means more nodes.
+
+- **Data drives:** the total read speed of the data drives should be at least the burst demand. The report estimates it as 60 MB/s for each HDD, 300 MB/s for each SSD (solid-state drive) and 1,000 MB/s for each NVMe drive. SAS drives count as the class they match: HDD for spinning disks, SSD for flash. A lower total raises the Backend-risk flag.
+- **How many drives:** the table shows the least number of drives for the burst demand, and the number for twice the demand, which is the recommendation.
+
+| Tier | Burst demand | HDD | SSD | NVMe |
+|---|---|---|---|---|
+| 10 TB/day | 3,280 MB/s | 55 (110 for twice) | 11 (22) | 4 (7) |
+| 100 TB/day | 8,430 MB/s | 141 (281) | 29 (57) | 9 (17) |
+
 - **Recommendation:** aim for twice the burst demand. A rebuild, a repair or a cleanup then does not slow the reads.
+- **Nodes for the drives:** divide the number of drives by the number of drives that one node holds. If the result is more than the nodes of section 4.1, the store needs more nodes. Slower drives therefore cost more nodes, and the diagram shows the same store with more nodes and slower disks.
+- **Small reads:** a hard disk serves only a limited number of random reads per second, typically 100 to 200. The report does not estimate this. At the peak of 10 TB/day, the search sends about 9,000 GETs per second. Many drives, or a cache, are needed for it, and the p99 of small reads shows if it is enough.
+- **Metadata:** flash is best, because metadata sets the latency of small reads. A store with metadata on hard disks can still pass, and its small reads are slower.
 - **HDD stores:** the 4.5 TB data set is small. If it is below 10% of the raw capacity, the disk heads move less and the result is optimistic. The report raises the Short-stroke flag.
-- **Not the limiting factor:** with NVMe drives in the Scality lab, drives were never the limit. The network was.
+- **Not the limiting factor in the Scality lab:** with NVMe drives, the drives were never the limit. The network was.
 
 ### 4.5 CPU and RAM of the nodes
 

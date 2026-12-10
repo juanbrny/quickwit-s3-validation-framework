@@ -8,7 +8,7 @@ A result is reliable when three things are true:
 - Nothing else loads the store or the clients during the run.
 - Two runs of the same test on the same store give the same answer.
 
-The first two Scality runs did not meet these rules. The lessons are in section 6.
+The first two runs on a vendor lab did not meet these rules. The lessons are in section 6.
 
 ## 1. The short version
 
@@ -129,7 +129,7 @@ Both diagrams show the ideal. The test sends at most 2,120 MB/s from two clients
 - **One client** is the minimum. It measures everything the architecture lists as measured, but it cannot send more than about 1,060 MB/s.
 - **Two clients** are ideal. They double the request rate that the test can reach. They also measure search latency during a searcher burst, because the second client plays the searchers.
 - **Never more than two.** This is a fixed boundary: the test must stay small enough for any vendor to set up.
-- Put the two clients on **different hosts**. If they share one host uplink, the uplink becomes the limit. In the Scality lab, the client `byoc-fd-a` shared one 25 GbE uplink with `byoc-fd-b`. That was safe only because `byoc-fd-b` was idle.
+- Put the two clients on **different hosts**. If they share one host uplink, the uplink becomes the limit. In one vendor lab, the client VM shared one 25 GbE uplink with another VM. That was safe only because the other VM was idle.
 
 ### 2.2 What each client needs
 
@@ -141,14 +141,14 @@ Both diagrams show the ideal. The test sends at most 2,120 MB/s from two clients
 | Disk | 100 GB local | Results and logs. |
 | Operating system | 64-bit Linux | The engine and the tools are built for it. |
 | Open files | Hard limit of 524,288 or more | A stalled store can hold 100,000 requests in flight. The engine raises its limit to the hard limit. |
-| Connection tracking | A large `nf_conntrack_max` (1,507,328 in the Scality lab), or no connection tracking | The store does not use HTTP/2, so each request opens its own connection. |
-| Ports | A wide ephemeral port range (28,232 ports in the Scality lab, which was enough in healthy runs) | One port for each open connection to one address. |
+| Connection tracking | A large `nf_conntrack_max` (1,507,328 in one vendor lab), or no connection tracking | The store does not use HTTP/2, so each request opens its own connection. |
+| Ports | A wide ephemeral port range (28,232 ports in one vendor lab, which was enough in healthy runs) | One port for each open connection to one address. |
 | Clock | NTP (Network Time Protocol) synchronised to 1 ms | Both clients start the soak at the same Unix time. |
 | Path to the store | No proxy, no NAT (network address translation) gateway, no TLS inspection | They add delay and a limit that is not the store. |
 
 ### 2.3 Check before you trust the clients
 
-- **Real link speed.** A virtual card can show 10,000 Mb/s, while the real uplink is 25 GbE. The path ceiling in stage S0 shows what the client can really receive. In the Scality lab it was 3,328 MB/s, more than 10 GbE.
+- **Real link speed.** A virtual card can show 10,000 Mb/s, while the real uplink is 25 GbE. The path ceiling in stage S0 shows what the client can really receive. In one vendor lab it was 3,328 MB/s, more than 10 GbE.
 - **Client-limited steps.** The test marks a step when CPU is above 80%, the link is above 1,060 MB/s, or the request schedule runs late. Such a step is not a storage result.
 - **Idle neighbours.** Other VMs on the same host and uplink must be idle.
 
@@ -205,7 +205,7 @@ The 0.85 is the usable share of a link. The extra node covers one node failure.
 
 ### 4.3 Load balancing
 
-- **No balancer:** acceptable if DNS (Domain Name System) round robin gives every node address and the clients use all of them. In the Scality lab, three nodes received 33%, 35% and 32% of the requests.
+- **No balancer:** acceptable if DNS (Domain Name System) round robin gives every node address and the clients use all of them. In one vendor lab, three nodes received about one third of the requests each.
 - **With a balancer:** it must carry the full burst, at least 3,180 MB/s at 10 TB/day, in each direction. It must not end TLS again with a small capacity, and it must not limit the number of connections. Declare its capacity.
 - **Declare it:** the report needs either `none` or a capacity in MB/s.
 
@@ -226,7 +226,7 @@ The test does not ask for a drive type. It asks for a result: the data drives mu
 - **Small reads:** a hard disk serves only a limited number of random reads per second, typically 100 to 200. The report does not estimate this. At the peak of 10 TB/day, the search sends about 9,000 GETs per second. Many drives, or a cache, are needed for it, and the p99 of small reads shows if it is enough.
 - **Metadata:** flash is best, because metadata sets the latency of small reads. A store with metadata on hard disks can still pass, and its small reads are slower.
 - **HDD stores:** the 4.5 TB data set is small. If it is below 10% of the raw capacity, the disk heads move less and the result is optimistic. The report raises the Short-stroke flag.
-- **Not the limiting factor in the Scality lab:** with NVMe drives, the drives were never the limit. The network was.
+- **Not the limiting factor in one vendor lab:** with NVMe drives, the drives were never the limit. The network was.
 
 ### 4.5 CPU and RAM of the nodes
 
@@ -244,12 +244,12 @@ The test does not ask for a drive type. It asks for a result: the data drives mu
 - **Capacity:** 5 TB free in one bucket. Versioning and object lock off.
 - **Access:** credentials for that bucket, and direct S3 access to one front-end node for the node probe. Access to every node is better.
 - **Isolation:** no other heavy workload during the run. If the store serves other tenants, the vendor declares their load.
-- **After large deletes:** the store may run background cleanup for hours. In the Scality lab, a run that began 5 minutes after a 4.5 TB delete was slow, and a run 3.5 hours later passed. The cause is not proven. Wait at least 4 hours after a large delete, or run the quick probe first (section 5).
+- **After large deletes:** the store may run background cleanup for hours. In one vendor lab, a run that began 5 minutes after a 4.5 TB delete was slow, and a run 3.5 hours later passed. The cause is not proven. Wait at least 4 hours after a large delete, or run the quick probe first (section 5).
 
 ### 4.8 Observability
 
 - Export node network throughput, CPU, disk input and output, queue depth, and the backlog of deletes during the run.
-- Turn on access logs for the bucket. The Scality logs (151 million requests) show how the requests split across nodes.
+- Turn on access logs for the bucket. Access logs show how the requests split across nodes.
 - Record the software version and every setting that differs from the default.
 
 ## 5. Before the run: checklist

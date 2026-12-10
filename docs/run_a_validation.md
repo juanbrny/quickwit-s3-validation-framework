@@ -19,15 +19,15 @@ You do not need an Amazon Web Services (AWS) account if you use the baselines of
 
 ## Install
 
-You need two things: the container image, and `byoc-s3`, a small script that runs it. The image is published as `ghcr.io/juanbrny/byoc-s3-validation`, for `linux/amd64` and `linux/arm64`. Docker picks the right one for your machine. These commands download the image, then write the script into a folder on your `PATH`:
+You need two things: the container image, and `byoc-s3`, a small script that runs it. Use the image of the current benchmark kit: `ghcr.io/juanbrny/byoc-s3-validation:kit-v2.0`, for `linux/amd64`. Only results from the same kit image are comparable (see the README, "Comparable results"). These commands download the image, then write the script into a folder on your `PATH`:
 
 ```bash
 mkdir -p ~/.local/bin
-docker run --rm ghcr.io/juanbrny/byoc-s3-validation print-wrapper > ~/.local/bin/byoc-s3
+docker run --rm ghcr.io/juanbrny/byoc-s3-validation:kit-v2.0 print-wrapper > ~/.local/bin/byoc-s3
 chmod +x ~/.local/bin/byoc-s3
 ```
 
-To update the tool, run `docker pull ghcr.io/juanbrny/byoc-s3-validation`. To run another image, for example one you built yourself, set `BYOC_S3_IMAGE`. To use Podman when both are installed, set `BYOC_S3_RUNTIME=podman`.
+Do not update the image during a test campaign. A new kit version gets a new image tag. To run another image, for example one you built yourself, set `BYOC_S3_IMAGE`. To use Podman when both are installed, set `BYOC_S3_RUNTIME=podman`.
 
 Every command on this page starts with `byoc-s3`. The script passes its arguments to the tool unchanged. It also sets up the container:
 

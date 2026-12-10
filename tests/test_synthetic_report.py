@@ -724,7 +724,7 @@ def test_the_burst_check_is_information_only_and_the_report_says_why(profile):
 
 
 def test_a_floor_node_probe_that_cannot_prove_the_burst_does_not_stop_a_fit(profile):
-    """The Scality case: one client reached 1,060 MB/s, the limit of the client, and the node limit lies above it."""
+    """The single-client case: one client reached 1,060 MB/s, the limit of the client, and the node limit lies above it."""
     res = results(s5=1060.0)
     res["stages"]["s5"]["lower_limit"] = True
     report = make(profile, res, declared={**GOOD_DECLARED, "nodes": 3, "node_line_rate_gbit": 25})

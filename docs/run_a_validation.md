@@ -8,7 +8,7 @@ The test measures what fits in that limit. It projects the rest with a fixed for
 
 ## What you need
 
-- Docker or Podman, on Linux or macOS. The tool runs in a container, for `linux/amd64` and `linux/arm64`. You do not need Python or Rust. To run without a container, see [Run from source](#run-from-source).
+- Docker or Podman, on Linux. The kit image runs on `linux/amd64` (x86-64). You do not need Python or Rust. To run without a container, see [Run from source](#run-from-source).
 - One test machine, and two are better. See [Choose the test machines](#choose-the-test-machines).
 - A bucket on the storage system you want to test, with 5 TB free. The run writes and deletes objects under the `qwcert/` prefix.
 - An access key and a secret key that can read, write and delete in that bucket. See [Permissions](#permissions) for the exact list.

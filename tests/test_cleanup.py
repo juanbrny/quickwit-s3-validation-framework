@@ -125,3 +125,35 @@ def test_cleanup_refuses_a_run_that_is_still_going(tmp_path):
     (tmp_path / ".running").write_text("")
     with pytest.raises(ValueError, match="still running"):
         cleanup_run(tmp_path, "testing", "testing")
+
+
+def test_cleanup_uses_the_flavor_of_the_first_stage_after_compat():
+    from run_validation import cleanup_flavor
+
+    manifest = {"stages": {
+        "compat": {"options": {"flavor": "auto"}, "recommended_flavor": "minio"},
+        "fanout": {"options": {"flavor": "scality"}},
+    }}
+    assert cleanup_flavor(manifest) == "scality"
+
+
+def test_cleanup_after_a_compat_only_run_uses_the_recommended_flavor():
+    """Without it, cleanup used virtual-hosted addresses, and a store that needs paths refused every delete."""
+    from run_validation import cleanup_flavor
+
+    manifest = {"stages": {"compat": {"options": {"flavor": "auto"}, "recommended_flavor": "scality"}}}
+    assert cleanup_flavor(manifest) == "scality"
+
+
+def test_cleanup_after_a_compat_run_with_a_chosen_flavor_uses_it():
+    from run_validation import cleanup_flavor
+
+    manifest = {"stages": {"compat": {"options": {"flavor": "minio"}, "recommended_flavor": None}}}
+    assert cleanup_flavor(manifest) == "minio"
+
+
+def test_cleanup_falls_back_to_the_default_flavor():
+    from run_validation import cleanup_flavor
+
+    assert cleanup_flavor({"stages": {"compat": {"options": {"flavor": "auto"}, "recommended_flavor": None}}}) == "none"
+    assert cleanup_flavor({"stages": {}}) == "none"

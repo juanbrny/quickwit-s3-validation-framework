@@ -38,7 +38,7 @@ One rule applies to every operation: small and large range reads, full reads of 
 | Keep-up | At least 95% of the target rate in every complete window of 60 seconds, for search GETs, ingestion writes and merge reads |
 | Consistency | Every read, list and delete after a write appears within 30 seconds |
 
-- **Retries and throttling:** each request gets at most 3 attempts, as in BYOC. A throttled answer is `503 SlowDown` (AWS S3) or `429 TooManyRequests` (for example Oracle Cloud Infrastructure (OCI) Object Storage). The test retries both, as BYOC does from version 0.1.38, and counts both as throttling.
+- **Retries and throttling:** each request gets at most 3 attempts, as in BYOC. A throttled answer is `503 SlowDown` (AWS S3) or `429 TooManyRequests` (for example Oracle Cloud Infrastructure (OCI) Object Storage). The test retries both, as BYOC does from version 0.1.38, and counts both as throttling. It also sends a GET again when its body fails partway, as BYOC does from the same version.
 - **Windows:** a window holds at least 40 expected operations. A slow operation, such as a merge write, uses a longer window.
 - **Samples:** a step with fewer than 100 requests of an operation gives no p99 for that operation. Its latency is not verified.
 - **Missing baseline:** a step that a provider did not run gives no limit. The latency of that step is not verified. The limits use only the steps that a baseline ran.

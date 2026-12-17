@@ -14,7 +14,7 @@ The tool runs in a container. You need Docker or Podman, and no Python or Rust. 
 
 ```bash
 mkdir -p ~/.local/bin
-docker run --rm ghcr.io/juanbrny/byoc-s3-validation print-wrapper > ~/.local/bin/byoc-s3
+docker run --rm ghcr.io/juanbrny/byoc-s3-validation:kit-v2.0 print-wrapper > ~/.local/bin/byoc-s3
 chmod +x ~/.local/bin/byoc-s3
 ```
 
@@ -46,6 +46,18 @@ Each document has one job. Read them in this order.
 | [Measurement policy](docs/measurement_policy.md) | See the exact rules and numbers. For reviewers. |
 
 The [background notes](docs/background/) explain how the tool was designed. You do not need them to run it. The folders `baselines/` and `infra/baseline-cloud/` hold the hyperscaler baselines and the code that measured them.
+
+## Comparable results: use the kit image
+
+Results are comparable only when they come from the same test code. So every published result names a **benchmark kit** version, and each kit has one fixed image.
+
+| Kit | Image | Test code | Baselines |
+|---|---|---|---|
+| v2.0 | `ghcr.io/juanbrny/byoc-s3-validation:kit-v2.0` (amd64) | Tag `v2.0.0` | `baselines/` of tag `v2.0.0` |
+
+- Run the test with the kit image. Do not build the tool from this branch, and do not use `:latest`.
+- Later tags can change the test code. A tag gives comparable results only when the table above lists it as a kit.
+- Each run records the kit in the `commit` field of its manifest, for example `kit-v2.0/b39c29bb…`. Send the whole run folder with your results.
 
 ## Versions
 

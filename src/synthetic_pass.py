@@ -192,7 +192,8 @@ def percentile(values: list[float], pct: float) -> float | None:
 
 
 def _is_throttle(code) -> bool:
-    return code in {"SlowDown", "503", "429", "RequestLimitExceeded", "Throttling", "ThrottlingException"}
+    from .qw_s3_client import is_throttle
+    return is_throttle(code)
 
 
 def ingestion_ops(rows: list[dict]) -> dict[str, dict]:

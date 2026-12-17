@@ -251,6 +251,29 @@ class PauseWatch(threading.Thread):
             wall, mono = now_wall, now_mono
 
 
+def cleanup_flavor(manifest):
+    """The flavor cleanup uses: the one the run used, so bulk delete and addressing behave the same way.
+
+    A stage after compat records the flavor it ran with. A run with only the
+    compatibility check has no such stage, so cleanup takes the flavor that
+    the check recommended. Without it, cleanup used the `none` flavor, with
+    virtual-hosted addresses. On a store that needs path-style addresses,
+    such as Oracle Cloud Infrastructure (OCI) Object Storage, every delete
+    then failed with a TLS (Transport Layer Security) error, and the test
+    objects stayed in the bucket.
+    """
+    stages = manifest.get("stages", {})
+    for name, record in stages.items():
+        flavor = record.get("options", {}).get("flavor")
+        if name != "compat" and flavor not in (None, "auto"):
+            return flavor
+    compat = stages.get("compat", {})
+    for flavor in (compat.get("recommended_flavor"), compat.get("options", {}).get("flavor")):
+        if flavor not in (None, "auto"):
+            return flavor
+    return "none"
+
+
 def cleanup_run(run_dir, access_key, secret_key, session=None, verify_tls=True):
     """Delete every object one run wrote. Returns the summary, also saved.
 
@@ -270,16 +293,7 @@ def cleanup_run(run_dir, access_key, secret_key, session=None, verify_tls=True):
         )
     manifest = read_json(path / "manifest.json")
     identity = manifest["identity"]
-    # Use the settings the run used, so bulk delete and addressing behave the
-    # same way they did during the run.
-    flavor = next(
-        (
-            record["options"]["flavor"]
-            for name, record in manifest["stages"].items()
-            if name != "compat" and record.get("options", {}).get("flavor") not in (None, "auto")
-        ),
-        "none",
-    )
+    flavor = cleanup_flavor(manifest)
     cfg = QwS3Config.from_flavor(
         flavor, identity["endpoint"], access_key, secret_key, identity["region"],
         verify_tls=verify_tls, session_token=session,

@@ -40,7 +40,9 @@ import aioboto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .concurrency_fanout import FanoutLevelResult, DEFAULT_LEVEL_REPEATS
-from .qw_s3_client import QwS3Config, boto_config, checksum_kwargs_for, connection_failure
+from .qw_s3_client import (
+    QwS3Config, boto_config, checksum_kwargs_for, connection_failure, is_throttle, retry_too_many_requests,
+)
 
 DEFAULT_CONCURRENCY_LEVELS = [1, 8, 16, 32, 64, 128]
 DEFAULT_PUT_SIZE_KB = 512  # a small immature-split-sized commit, per docs/03
@@ -84,8 +86,7 @@ async def _run_one_level(s3_client, cfg: QwS3Config, bucket: str, prefix: str,
 
     latencies = [r["latency_s"] for r in responses]
     errors = [r for r in responses if not r["ok"]]
-    throttles = [r for r in errors if (r.get("error") or "").lower()
-                 in ("slowdown", "requestlimitexceeded", "503", "throttlingexception")]
+    throttles = [r for r in errors if is_throttle(r.get("error"))]
     uploaded_keys = [r["key"] for r in responses if r["ok"]]
 
     result = FanoutLevelResult(
@@ -132,6 +133,7 @@ async def _run_put_fanout_sweep_async(cfg: QwS3Config, bucket: str, prefix: str,
     results = []
     all_keys = []
     async with session.client("s3", **kwargs) as s3_client:
+        retry_too_many_requests(s3_client)
         all_keys.extend(await _warm_up_connections(s3_client, cfg, bucket, prefix, payload, top))
         for k in concurrency_levels:
             result, keys = await _run_level_with_repeats(s3_client, cfg, bucket, prefix, payload, k, repeats)

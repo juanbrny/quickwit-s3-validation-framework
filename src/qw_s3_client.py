@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import io
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -263,6 +264,7 @@ class QwS3Client:
             config=boto_cfg,
             verify=cfg.verify_tls,
         )
+        retry_too_many_requests(self._client)
 
     # ---- bucket lifecycle -------------------------------------------------
     def ensure_bucket(self, bucket: str):
@@ -510,6 +512,50 @@ def addressing_style(cfg: "QwS3Config") -> str:
     return "virtual"
 
 
+# Every request gets at most three attempts, the same as the Rust engine.
+MAX_ATTEMPTS = 3
+
+# The error codes and HTTP statuses that mean "slow down". AWS S3 answers
+# 503 SlowDown. Some stores answer 429 TooManyRequests instead, for example
+# Oracle Cloud Infrastructure (OCI) Object Storage. Keep this set the same as
+# `is_throttle` in `loadgen/src/stats.rs`.
+THROTTLE_CODES = frozenset(code.lower() for code in (
+    "SlowDown", "503", "429", "RequestLimitExceeded", "Throttling",
+    "ThrottlingException", "TooManyRequests", "TooManyRequestsException",
+))
+
+
+def is_throttle(code) -> bool:
+    """True when an error code or HTTP status asks the client to slow down."""
+    return bool(code) and str(code).lower() in THROTTLE_CODES
+
+
+def _retry_too_many_requests(response=None, attempts=1, **_kwargs):
+    """Retry HTTP 429 (Too Many Requests) as a throttling error.
+
+    botocore's standard mode retries 503 SlowDown, but not 429. BYOC retries
+    429 from version 0.1.38, so this tool does too. Otherwise the test is
+    stricter than BYOC on stores that answer 429. The delay is the one of
+    standard mode: a random time up to 1 second, then up to 2 seconds.
+    Returning None leaves every other answer to the standard retry handler.
+    """
+    if response is None or attempts >= MAX_ATTEMPTS:
+        return None
+    http_response, parsed = response
+    code = ((parsed or {}).get("Error") or {}).get("Code")
+    if getattr(http_response, "status_code", None) != 429 and code not in ("TooManyRequests", "TooManyRequestsException"):
+        return None
+    return random.random() * min(20.0, 2 ** (attempts - 1))
+
+
+def retry_too_many_requests(client):
+    """Make a boto3 or aioboto3 S3 client retry HTTP 429. Returns the client."""
+    client.meta.events.register_first(
+        "needs-retry.s3", _retry_too_many_requests, unique_id="byoc-retry-http-429",
+    )
+    return client
+
+
 def boto_config(cfg: "QwS3Config", max_pool_connections: int) -> BotoConfig:
     """Shared botocore settings for every client this framework builds.
 
@@ -527,7 +573,7 @@ def boto_config(cfg: "QwS3Config", max_pool_connections: int) -> BotoConfig:
         signature_version="s3v4",
         s3={"addressing_style": addressing_style(cfg)},
         max_pool_connections=max_pool_connections,
-        retries={"max_attempts": 3, "mode": "standard"},
+        retries={"max_attempts": MAX_ATTEMPTS, "mode": "standard"},
         request_checksum_calculation="when_required",
     )
 

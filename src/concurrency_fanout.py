@@ -58,7 +58,9 @@ from typing import Optional
 import aioboto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .qw_s3_client import QwS3Client, QwS3Config, boto_config, connection_failure
+from .qw_s3_client import (
+    QwS3Client, QwS3Config, boto_config, connection_failure, is_throttle, retry_too_many_requests,
+)
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -198,8 +200,7 @@ async def _run_one_level(s3_client, bucket: str, key: str, obj_size: int, k: int
 
     latencies = [r["latency_s"] for r in responses]
     errors = [r for r in responses if not r["ok"]]
-    throttles = [r for r in errors if (r.get("error") or "").lower()
-                 in ("slowdown", "requestlimitexceeded", "503", "throttlingexception")]
+    throttles = [r for r in errors if is_throttle(r.get("error"))]
 
     return FanoutLevelResult(
         concurrency=k, wall_clock_s=wall_clock, per_request_latencies_s=latencies,
@@ -244,6 +245,7 @@ async def _run_fanout_sweep_async(cfg: QwS3Config, bucket: str, key: str, obj_si
     kwargs = _async_client_kwargs(cfg, top)
     results = []
     async with session.client("s3", **kwargs) as s3_client:
+        retry_too_many_requests(s3_client)
         await _warm_up_connections(s3_client, bucket, key, obj_size, top)
         for k in concurrency_levels:
             results.append(await _run_level_with_repeats(s3_client, bucket, key, obj_size, k, repeats))

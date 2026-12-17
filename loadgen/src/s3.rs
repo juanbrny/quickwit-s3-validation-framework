@@ -21,6 +21,8 @@ use aws_sdk_s3::types::{ChecksumAlgorithm, CompletedMultipartUpload, CompletedPa
 use aws_sdk_s3::Client;
 use aws_smithy_http_client::tls::{self, TlsContext, TrustStore};
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
+use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
+use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryAction};
 use aws_smithy_types::retry::RetryConfig;
 use aws_smithy_types::timeout::TimeoutConfig;
 use base64::Engine;
@@ -154,6 +156,29 @@ pub fn checksum_calculation(settings: &StorageSettings) -> RequestChecksumCalcul
     }
 }
 
+/// Retries HTTP 429 (Too Many Requests) as a throttling error.
+///
+/// AWS S3 asks a client to slow down with 503 SlowDown, and the SDK retries
+/// that. Some stores answer 429 TooManyRequests instead, for example Oracle
+/// Cloud Infrastructure (OCI) Object Storage. The SDK does not retry 429 on
+/// its own. BYOC retries it from version 0.1.38, so the engine does too.
+/// Otherwise the test is stricter than BYOC on those stores.
+#[derive(Debug)]
+pub struct TooManyRequests;
+
+impl ClassifyRetry for TooManyRequests {
+    fn classify_retry(&self, ctx: &InterceptorContext) -> RetryAction {
+        match ctx.response() {
+            Some(response) if response.status().as_u16() == 429 => RetryAction::throttling_error(),
+            _ => RetryAction::NoActionIndicated,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "HTTP 429 Too Many Requests"
+    }
+}
+
 pub fn build_client(connection: &Connection, settings: &StorageSettings) -> Result<Client, String> {
     let trust = match &connection.ca_bundle {
         // Like boto3's `verify=<path>`: the bundle replaces the system roots.
@@ -201,6 +226,7 @@ pub fn build_client(connection: &Connection, settings: &StorageSettings) -> Resu
         .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
         // Three attempts in standard mode, the same as the Python engine.
         .retry_config(RetryConfig::standard().with_max_attempts(3))
+        .retry_classifier(TooManyRequests)
         .timeout_config(
             TimeoutConfig::builder()
                 .connect_timeout(Duration::from_secs(10))
@@ -554,6 +580,24 @@ mod tests {
         let node = NodeResolver::new("s3.example.test".into(), &["10.9.9.9".into()]).unwrap();
         let resolver = EngineResolver::new(Some(node));
         assert_eq!(resolver.resolve_dns("bucket.s3.example.test").await.unwrap()[0].to_string(), "10.9.9.9");
+    }
+
+    fn classify_status(status: u16) -> RetryAction {
+        use aws_smithy_runtime_api::client::interceptors::context::Input;
+        use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+        use aws_smithy_runtime_api::http::StatusCode;
+        use aws_smithy_types::body::SdkBody;
+        let mut ctx = InterceptorContext::new(Input::erase(()));
+        ctx.set_response(HttpResponse::new(StatusCode::try_from(status).unwrap(), SdkBody::empty()));
+        TooManyRequests.classify_retry(&ctx)
+    }
+
+    #[test]
+    fn http_429_is_retried_as_throttling() {
+        assert_eq!(classify_status(429), RetryAction::throttling_error());
+        for status in [200, 206, 403, 404, 500, 503] {
+            assert_eq!(classify_status(status), RetryAction::NoActionIndicated, "{status}");
+        }
     }
 
     #[test]

@@ -137,6 +137,27 @@ fn stream_failure(error: &(dyn Error + 'static)) -> Failure {
     Failure { code: code.into(), runner_fault }
 }
 
+/// Attempts of a GET whose body fails partway. The same 3 attempts as the SDK retries.
+const GET_MAX_ATTEMPTS: u32 = 3;
+
+/// The delay before the next attempt: a random time up to 1 second, then up to 2 seconds,
+/// as in the standard retry mode of the SDK.
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs_f64(rand::random::<f64>() * f64::from(1u32 << (attempt - 1).min(4)))
+}
+
+/// Reads a whole response body. Returns the bytes read, also on a failure.
+async fn read_body(mut body: ByteStream) -> Result<u64, (u64, Failure)> {
+    let mut bytes = 0u64;
+    loop {
+        match body.try_next().await {
+            Ok(Some(chunk)) => bytes += chunk.len() as u64,
+            Ok(None) => return Ok(bytes),
+            Err(e) => return Err((bytes, stream_failure(&e))),
+        }
+    }
+}
+
 pub struct Store {
     client: Client,
     bucket: String,
@@ -454,17 +475,23 @@ impl Store {
     async fn get(&self, op: &'static str, key: &str, range: Option<String>) -> Outcome {
         let _permit = self.permits.acquire().await;
         let started = Instant::now();
-        let response = match self.client.get_object().bucket(&self.bucket).key(key).set_range(range).send().await {
-            Ok(r) => r,
-            Err(e) => return Outcome::failed(op, started, 0, classify(&e)),
-        };
-        let mut body = response.body;
-        let mut bytes = 0u64;
+        let mut attempt = 1;
         loop {
-            match body.try_next().await {
-                Ok(Some(chunk)) => bytes += chunk.len() as u64,
-                Ok(None) => return Outcome::ok(op, started, bytes),
-                Err(e) => return Outcome::failed(op, started, bytes, stream_failure(&e)),
+            let response = match self.client.get_object().bucket(&self.bucket).key(key).set_range(range.clone()).send().await {
+                Ok(r) => r,
+                Err(e) => return Outcome::failed(op, started, 0, classify(&e)),
+            };
+            match read_body(response.body).await {
+                Ok(bytes) => return Outcome::ok(op, started, bytes),
+                Err((bytes, failure)) => {
+                    // A read that fails partway is sent again, as BYOC does from version
+                    // 0.1.38. The latency covers every attempt, as BYOC sees it.
+                    if failure.runner_fault || attempt >= GET_MAX_ATTEMPTS {
+                        return Outcome::failed(op, started, bytes, failure);
+                    }
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                    attempt += 1;
+                }
             }
         }
     }
@@ -598,6 +625,63 @@ mod tests {
         for status in [200, 206, 403, 404, 500, 503] {
             assert_eq!(classify_status(status), RetryAction::NoActionIndicated, "{status}");
         }
+    }
+
+    /// A server that cuts the body of the first `cut` GETs after 10 of 100 bytes, then answers in full.
+    async fn cutting_server(cut: usize) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut request = vec![0u8; 8192];
+                    let _ = socket.read(&mut request).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                    let body = if n <= cut { vec![b'x'; 10] } else { vec![b'x'; 100] };
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    async fn store_for(endpoint: String) -> Store {
+        let connection = Connection {
+            endpoint: Some(endpoint),
+            region: "us-east-1".into(),
+            access_key: "testing".into(),
+            secret_key: "testing".into(),
+            session_token: None,
+            bucket: "bucket".into(),
+            prefix: "p".into(),
+            ca_bundle: None,
+            node_addresses: vec![],
+        };
+        let settings = flavor("disabled");
+        Store::new(build_client(&connection, &settings).unwrap(), "bucket".into(), settings)
+    }
+
+    #[tokio::test]
+    async fn a_read_cut_partway_is_sent_again() {
+        let (endpoint, seen) = cutting_server(2).await;
+        let outcome = store_for(endpoint).await.get_full("key").await;
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_read_cut_every_time_fails_after_three_attempts() {
+        let (endpoint, seen) = cutting_server(100).await;
+        let outcome = store_for(endpoint).await.get_full("key").await;
+        assert!(!outcome.ok);
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
     }
 
     #[test]
